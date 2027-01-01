@@ -130,6 +130,9 @@ pub struct QwenConfig {
     pub linear_value_head_dim: usize,
     pub linear_num_key_heads: usize,
     pub linear_num_value_heads: usize,
+    /// True for llama.cpp GGUF checkpoints where V heads are reordered from grouped
+    /// (`vh / v_per_k`) to tiled (`vh % num_k_heads`) order for `ggml_repeat` broadcast.
+    pub linear_v_heads_tiled: bool,
     pub output_gate_is_sigmoid: bool,
 
     // Mixture of Experts (Qwen2-MoE / Qwen3-MoE / Qwen3.5-MoE / Qwen4)
@@ -539,6 +542,7 @@ impl QwenConfig {
             linear_value_head_dim,
             linear_num_key_heads,
             linear_num_value_heads,
+            linear_v_heads_tiled: false,
             output_gate_is_sigmoid,
             num_experts,
             num_experts_per_tok,
@@ -699,6 +703,7 @@ impl QwenConfig {
             linear_value_head_dim,
             linear_num_key_heads,
             linear_num_value_heads,
+            linear_v_heads_tiled: true,
             output_gate_is_sigmoid: false,
             num_experts,
             num_experts_per_tok,

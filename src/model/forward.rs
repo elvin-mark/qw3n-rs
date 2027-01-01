@@ -808,7 +808,11 @@ impl QwenModel {
             let v_all = &row[2 * key_dim..conv_dim];
 
             for vh in 0..num_v_heads {
-                let kh = vh / v_per_k;
+                let kh = if cfg.linear_v_heads_tiled {
+                    vh % num_k_heads
+                } else {
+                    vh / v_per_k
+                };
                 q_buf.copy_from_slice(&q_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
                 k_buf.copy_from_slice(&k_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
                 l2norm_inplace(&mut q_buf, 1e-6);
