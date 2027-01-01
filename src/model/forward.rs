@@ -177,7 +177,7 @@ impl QwenModel {
             )));
         }
 
-        if self.config.supports_gpu_resident_session() {
+        if self.config.supports_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
             match &self.backend {
                 Backend::Vulkan(_) => {
                     return self.forward_vulkan(input_ids, cache, all_logits);
@@ -217,12 +217,25 @@ impl QwenModel {
             )));
         }
 
-        if self.config.supports_gpu_resident_session() && input_ids.len() == 1 {
-            match &self.backend {
-                Backend::Vulkan(_) => return self.forward_vulkan_greedy(input_ids, cache),
-                Backend::Cuda(_) => return self.forward_cuda_greedy(input_ids, cache),
-                Backend::Metal(_) => return self.forward_metal_greedy(input_ids, cache),
-                Backend::Cpu { .. } => {}
+        if self.config.supports_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
+            if input_ids.len() == 1 {
+                match &self.backend {
+                    Backend::Vulkan(_) => return self.forward_vulkan_greedy(input_ids, cache),
+                    Backend::Cuda(_) => return self.forward_cuda_greedy(input_ids, cache),
+                    Backend::Metal(_) => return self.forward_metal_greedy(input_ids, cache),
+                    Backend::Cpu { .. } => {}
+                }
+            } else if !matches!(self.backend, Backend::Cpu { .. }) {
+                let logits = self.forward(input_ids, cache, false)?;
+                let mut best_i = 0u32;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in logits.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i as u32;
+                    }
+                }
+                return Ok(best_i);
             }
         }
 
