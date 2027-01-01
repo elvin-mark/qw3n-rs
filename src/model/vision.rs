@@ -3,6 +3,7 @@
 
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
+use crate::formats::gguf::{GgmlType, GgufFile};
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::VisionConfig;
 
@@ -140,6 +141,162 @@ impl QwenVisionModel {
             fc2_bias: load_vec(&format!("{mp}.linear_fc2.bias"))?,
         };
 
+        Ok(Self {
+            config: cfg,
+            patch_embed_w,
+            patch_embed_b,
+            pos_embed,
+            inv_freq,
+            blocks,
+            merger,
+        })
+    }
+
+    /// Load a Qwen Vision encoder from a `llama.cpp` `mmproj-*.gguf` file.
+    pub fn load_gguf(gguf: &GgufFile, backend: &Backend) -> Result<Self> {
+        let meta_usize = |k: &str, def: usize| -> usize {
+            gguf.get_meta(k).and_then(|v| v.as_usize()).unwrap_or(def)
+        };
+        let depth = meta_usize("clip.vision.block_count", 27);
+        let hidden_size = meta_usize("clip.vision.embedding_length", 1152);
+        let intermediate_size = meta_usize("clip.vision.feed_forward_length", 4304);
+        let num_heads = meta_usize("clip.vision.attention.head_count", 16);
+        let patch_size = meta_usize("clip.vision.patch_size", 16);
+        let spatial_merge_size = meta_usize("clip.vision.spatial_merge_size", 2);
+        let out_hidden_size = meta_usize("clip.vision.projection_dim", 2048);
+        let has_t1 = gguf.contains("v.patch_embd.weight.1");
+        let temporal_patch_size = if has_t1 { 2 } else { 1 };
+        let in_channels = 3usize;
+        let rope_theta = gguf
+            .get_meta("clip.vision.rope.freq_base")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10000.0);
+
+        let load_f32_vec = |name: &str| -> Result<Vec<f32>> { Ok(gguf.load_f32(name)?.1) };
+        let load_mat = |name: &str| -> Result<WeightMatrix> {
+            let (info, shared) = gguf.tensor_shared(name)?;
+            let in_f = info.dims[0];
+            let out_f = info.dims[1];
+            if info.ggml_type == GgmlType::F32 {
+                WeightMatrix::new(out_f, in_f, gguf.load_f32(name)?.1, backend)
+            } else {
+                WeightMatrix::from_shared_quantized(out_f, in_f, info.ggml_type, shared, backend)
+            }
+        };
+
+        // Patch embedding: v.patch_embd.weight (+ optional temporal slice v.patch_embd.weight.1)
+        let (pe0_dims, pe0_data) = gguf.load_f32("v.patch_embd.weight")?;
+        let patch_embed_w = if has_t1 {
+            let (_, pe1_data) = gguf.load_f32("v.patch_embd.weight.1")?;
+            // Each slice is [hidden_size, C, P, P]; interleave into [hidden_size, C, 2, P, P]
+            let spatial_per_ch = patch_size * patch_size;
+            let slice_in = in_channels * spatial_per_ch;
+            let mut merged = Vec::with_capacity(hidden_size * slice_in * 2);
+            for o in 0..hidden_size {
+                for c in 0..in_channels {
+                    let off = o * slice_in + c * spatial_per_ch;
+                    merged.extend_from_slice(&pe0_data[off..off + spatial_per_ch]);
+                    merged.extend_from_slice(&pe1_data[off..off + spatial_per_ch]);
+                }
+            }
+            WeightMatrix::new(hidden_size, slice_in * 2, merged, backend)?
+        } else {
+            let total: usize = pe0_dims.iter().product();
+            WeightMatrix::new(hidden_size, total / hidden_size, pe0_data, backend)?
+        };
+        let patch_embed_b = if gguf.contains("v.patch_embd.bias") {
+            load_f32_vec("v.patch_embd.bias")?
+        } else {
+            vec![0.0f32; hidden_size]
+        };
+
+        let (pos_dims, pos_embed) = gguf.load_f32("v.position_embd.weight")?;
+        let num_position_embeddings = if pos_dims.len() >= 2 {
+            pos_dims[1]
+        } else {
+            pos_embed.len() / hidden_size
+        };
+
+        let head_dim = hidden_size / num_heads;
+        let spatial_dim = head_dim / 2;
+        let inv_freq: Vec<f32> = (0..spatial_dim / 2)
+            .map(|i| {
+                let exp = (2 * i) as f64 / (spatial_dim as f64);
+                (1.0 / rope_theta.powf(exp)) as f32
+            })
+            .collect();
+
+        let mut blocks = Vec::with_capacity(depth);
+        for i in 0..depth {
+            let bp = format!("v.blk.{i}");
+            let (qkv, qkv_bias) = if gguf.contains(&format!("{bp}.attn_qkv.weight")) {
+                (
+                    load_mat(&format!("{bp}.attn_qkv.weight"))?,
+                    load_f32_vec(&format!("{bp}.attn_qkv.bias"))?,
+                )
+            } else {
+                // Concatenate separate attn_q, attn_k, attn_v into fused QKV
+                let mut w_all = Vec::with_capacity(3 * hidden_size * hidden_size);
+                w_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_q.weight"))?);
+                w_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_k.weight"))?);
+                w_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_v.weight"))?);
+                let mut b_all = Vec::with_capacity(3 * hidden_size);
+                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_q.bias"))?);
+                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_k.bias"))?);
+                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_v.bias"))?);
+                (
+                    WeightMatrix::new(3 * hidden_size, hidden_size, w_all, backend)?,
+                    b_all,
+                )
+            };
+            blocks.push(VisionBlock {
+                norm1_w: load_f32_vec(&format!("{bp}.ln1.weight"))?,
+                norm1_b: load_f32_vec(&format!("{bp}.ln1.bias"))?,
+                norm2_w: load_f32_vec(&format!("{bp}.ln2.weight"))?,
+                norm2_b: load_f32_vec(&format!("{bp}.ln2.bias"))?,
+                qkv,
+                qkv_bias,
+                proj: load_mat(&format!("{bp}.attn_out.weight"))?,
+                proj_bias: load_f32_vec(&format!("{bp}.attn_out.bias"))?,
+                mlp_fc1: load_mat(&format!("{bp}.ffn_up.weight"))?,
+                mlp_fc1_bias: load_f32_vec(&format!("{bp}.ffn_up.bias"))?,
+                mlp_fc2: load_mat(&format!("{bp}.ffn_down.weight"))?,
+                mlp_fc2_bias: load_f32_vec(&format!("{bp}.ffn_down.bias"))?,
+            });
+        }
+
+        let norm_w_name = if gguf.contains("v.post_ln.weight") {
+            "v.post_ln.weight"
+        } else {
+            "mm.norm.weight"
+        };
+        let norm_b_name = if gguf.contains("v.post_ln.bias") {
+            "v.post_ln.bias"
+        } else {
+            "mm.norm.bias"
+        };
+        let merger = VisionPatchMerger {
+            norm_w: load_f32_vec(norm_w_name)?,
+            norm_b: load_f32_vec(norm_b_name)?,
+            fc1: load_mat("mm.0.weight")?,
+            fc1_bias: load_f32_vec("mm.0.bias")?,
+            fc2: load_mat("mm.2.weight")?,
+            fc2_bias: load_f32_vec("mm.2.bias")?,
+        };
+
+        let cfg = VisionConfig {
+            depth,
+            hidden_size,
+            intermediate_size,
+            num_heads,
+            in_channels,
+            patch_size,
+            spatial_merge_size,
+            temporal_patch_size,
+            out_hidden_size,
+            num_position_embeddings,
+            rope_theta,
+        };
         Ok(Self {
             config: cfg,
             patch_embed_w,

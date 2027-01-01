@@ -36,7 +36,9 @@ fn usage() {
            --top-p F                                 Top-p nucleus sampling (default: 0.95)\n\
            --threads N                               CPU thread count\n\
            --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run\n\
+           --mmproj PATH                             Sidecar vision projector (.gguf, .safetensors, or dir)\n\
            --mtp K                                   Enable MTP speculative decoding with K draft tokens\n\
+           --mtp-model PATH                          Sidecar MTP drafter weights (.gguf, .safetensors, or dir)\n\
            --pixels-bin PATH                         Raw f32 patch pixels (for cross-validation)\n\
            --grid-thw T,H,W                          Image grid_thw (for cross-validation)\n\
            --decode-steps N                          Extra autoregressive steps for dump-logits"
@@ -62,6 +64,8 @@ pub fn run() -> Result<()> {
     let mut all_logits = false;
     let mut threads: Option<usize> = None;
     let mut image_path: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
+    let mut mtp_model_path: Option<PathBuf> = None;
     let mut pixels_bin: Option<PathBuf> = None;
     let mut grid_thw: Vec<[usize; 3]> = Vec::new();
     let mut mtp_k: usize = 0;
@@ -176,6 +180,19 @@ pub fn run() -> Result<()> {
                     args.get(i).ok_or_else(|| Error::InvalidArg("missing --image".into()))?,
                 ));
             }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| Error::InvalidArg("missing --mmproj".into()))?,
+                ));
+            }
+            "--mtp-model" => {
+                i += 1;
+                mtp_model_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --mtp-model".into()))?,
+                ));
+            }
             "--pixels-bin" => {
                 i += 1;
                 pixels_bin = Some(PathBuf::from(
@@ -224,9 +241,20 @@ pub fn run() -> Result<()> {
         }
     }
 
+    let load_with_sidecars = |backend: Backend| -> Result<(crate::model::QwenModel, crate::tokenizer::Tokenizer)> {
+        let (mut model, tok) = load_model_and_tokenizer(&model_path, backend)?;
+        if let Some(mp) = &mmproj_path {
+            model.load_mmproj(mp)?;
+        }
+        if let Some(mtp_p) = &mtp_model_path {
+            model.load_mtp(mtp_p)?;
+        }
+        Ok((model, tok))
+    };
+
     match cmd {
         "info" => {
-            let (model, tok) = load_model_and_tokenizer(&model_path, backend)?;
+            let (model, tok) = load_with_sidecars(backend)?;
             let c = &model.config;
             println!("Architecture: {}", c.arch.name());
             println!("Backend:      {}", model.backend.name());
@@ -279,7 +307,7 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         "run" => {
-            let (model, tok) = load_model_and_tokenizer(&model_path, backend)?;
+            let (model, tok) = load_with_sidecars(backend)?;
             eprintln!(
                 "Loaded {} on {}",
                 model.config.arch.name(),
@@ -372,7 +400,7 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         "dump-logits" => {
-            let (model, tok) = load_model_and_tokenizer(&model_path, backend)?;
+            let (model, tok) = load_with_sidecars(backend)?;
             let ids: Vec<u32> = tokens_csv
                 .split(',')
                 .filter(|s| !s.trim().is_empty())

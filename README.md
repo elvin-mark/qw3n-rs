@@ -30,9 +30,11 @@ cargo build --release
 # Inspect model architecture
 ./target/release/qw3n info --model /path/to/qwen-model
 
-# Run generation (with optional image input and/or MTP speculative decoding)
+# Run generation (with optional image input, sidecar --mmproj / --mtp-model, and --mtp)
 ./target/release/qw3n run \
-  --model /path/to/qwen-model \
+  --model /path/to/qwen-model.gguf \
+  --mmproj /path/to/mmproj.gguf \
+  --mtp-model /path/to/mtp.safetensors \
   --prompt "Describe this image." \
   --image /path/to/photo.jpg \
   --mtp 3 \
