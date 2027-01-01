@@ -6,6 +6,8 @@ use crate::formats::gguf::{GgmlType, GgufFile};
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::{LayerType, QwenConfig};
 use crate::model::embedding::EmbeddingTable;
+use crate::model::mtp::QwenMtpDrafter;
+use crate::model::vision::QwenVisionModel;
 use crate::model::{
     DecoderLayer, DenseMlpLayer, ExpertGateUp, FeedForward, FullAttnLayer, GpuVec,
     HyperConnectionLayer, LinearAttnLayer, MoeMlpLayer, PleLayer, QsaIndexerLayer, QwenModel,
@@ -569,6 +571,99 @@ fn load_from_safetensors(
 
     let inv_freq = GpuVec::new(build_inv_freq(&cfg), &backend)?;
 
+    // Optional Vision Encoder (Qwen3.5 / Qwen4 multimodal)
+    let vision = if let Some(vcfg) = cfg.vision_config.clone() {
+        if st.contains("model.visual.patch_embed.proj.weight")
+            || st.contains("visual.patch_embed.proj.weight")
+        {
+            Some(QwenVisionModel::load_safetensors(st, vcfg, &backend)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Optional Multi-Token Prediction (MTP) drafter (`mtp.*`)
+    let mtp = if st.contains("mtp.fc.weight") {
+        let pre_fc_norm_embedding =
+            load_st_norm(st, "mtp.pre_fc_norm_embedding.weight", zc)?;
+        let pre_fc_norm_hidden = load_st_norm(st, "mtp.pre_fc_norm_hidden.weight", zc)?;
+        let fc = load_st_matrix(st, "mtp.fc.weight", &backend)?;
+        let norm = load_st_norm(st, "mtp.norm.weight", zc)?;
+        let mut mtp_layers = Vec::new();
+        let mut l = 0usize;
+        while st.contains(&format!("mtp.layers.{l}.input_layernorm.weight")) {
+            let lp = format!("mtp.layers.{l}");
+            let input_layernorm = Some(GpuVec::new(
+                load_st_norm(st, &format!("{lp}.input_layernorm.weight"), zc)?,
+                &backend,
+            )?);
+            let post_attention_layernorm = Some(GpuVec::new(
+                load_st_norm(st, &format!("{lp}.post_attention_layernorm.weight"), zc)?,
+                &backend,
+            )?);
+            let ap = format!("{lp}.self_attn");
+            let q_proj = load_st_matrix(st, &format!("{ap}.q_proj.weight"), &backend)?;
+            let k_proj = load_st_matrix(st, &format!("{ap}.k_proj.weight"), &backend)?;
+            let v_proj = load_st_matrix(st, &format!("{ap}.v_proj.weight"), &backend)?;
+            let o_proj = load_st_matrix(st, &format!("{ap}.o_proj.weight"), &backend)?;
+            let q_norm = if st.contains(&format!("{ap}.q_norm.weight")) {
+                Some(GpuVec::new(
+                    load_st_norm(st, &format!("{ap}.q_norm.weight"), zc)?,
+                    &backend,
+                )?)
+            } else {
+                None
+            };
+            let k_norm = if st.contains(&format!("{ap}.k_norm.weight")) {
+                Some(GpuVec::new(
+                    load_st_norm(st, &format!("{ap}.k_norm.weight"), zc)?,
+                    &backend,
+                )?)
+            } else {
+                None
+            };
+            let mixer = TokenMixer::FullAttn(FullAttnLayer {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm,
+                k_norm,
+                indexer: None,
+            });
+            let mp = format!("{lp}.mlp");
+            let ffn = if st.contains(&format!("{mp}.gate.weight")) {
+                FeedForward::Moe(load_st_moe(st, &mp, &cfg, &backend)?)
+            } else {
+                FeedForward::Dense(load_st_dense_mlp(st, &mp, &backend)?)
+            };
+            mtp_layers.push(DecoderLayer {
+                input_layernorm,
+                post_attention_layernorm,
+                attn_hc: None,
+                mlp_hc: None,
+                ple: None,
+                mixer,
+                ffn,
+            });
+            l += 1;
+        }
+        Some(QwenMtpDrafter {
+            pre_fc_norm_embedding,
+            pre_fc_norm_hidden,
+            fc,
+            layers: mtp_layers,
+            norm,
+        })
+    } else {
+        None
+    };
+
     Ok(QwenModel {
         config: cfg,
         backend,
@@ -578,6 +673,8 @@ fn load_from_safetensors(
         final_hc_mixer,
         lm_head,
         inv_freq,
+        vision,
+        mtp,
     })
 }
 
@@ -796,5 +893,7 @@ fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<
         final_hc_mixer: None,
         lm_head,
         inv_freq,
+        vision: None,
+        mtp: None,
     })
 }

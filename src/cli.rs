@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::backend::{Backend, DevicePreference};
 use crate::error::{Error, Result};
 use crate::model::cache::KvCacheType;
-use crate::model::generate::{generate, SamplingParams};
+use crate::model::generate::{generate, generate_with_mtp, SamplingParams};
 use crate::model::loader::load_model_and_tokenizer;
 
 fn parse_device(s: &str) -> Result<DevicePreference> {
@@ -35,6 +35,10 @@ fn usage() {
            --top-k N                                 Top-k sampling (default: 40)\n\
            --top-p F                                 Top-p nucleus sampling (default: 0.95)\n\
            --threads N                               CPU thread count\n\
+           --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run\n\
+           --mtp K                                   Enable MTP speculative decoding with K draft tokens\n\
+           --pixels-bin PATH                         Raw f32 patch pixels (for cross-validation)\n\
+           --grid-thw T,H,W                          Image grid_thw (for cross-validation)\n\
            --decode-steps N                          Extra autoregressive steps for dump-logits"
     );
 }
@@ -57,6 +61,10 @@ pub fn run() -> Result<()> {
     let mut decode_steps = 0usize;
     let mut all_logits = false;
     let mut threads: Option<usize> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut pixels_bin: Option<PathBuf> = None;
+    let mut grid_thw: Vec<[usize; 3]> = Vec::new();
+    let mut mtp_k: usize = 0;
     let mut sampling = SamplingParams::default();
 
     let mut i = 2;
@@ -162,6 +170,45 @@ pub fn run() -> Result<()> {
             "--all-logits" => {
                 all_logits = true;
             }
+            "--image" => {
+                i += 1;
+                image_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| Error::InvalidArg("missing --image".into()))?,
+                ));
+            }
+            "--pixels-bin" => {
+                i += 1;
+                pixels_bin = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --pixels-bin".into()))?,
+                ));
+            }
+            "--grid-thw" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArg("missing --grid-thw".into()))?;
+                let parts: Vec<usize> = s
+                    .split(',')
+                    .map(|p| {
+                        p.trim()
+                            .parse::<usize>()
+                            .map_err(|_| Error::InvalidArg(format!("invalid grid-thw '{s}'")))
+                    })
+                    .collect::<Result<_>>()?;
+                if parts.len() != 3 {
+                    return Err(Error::InvalidArg("--grid-thw expects T,H,W".into()));
+                }
+                grid_thw.push([parts[0], parts[1], parts[2]]);
+            }
+            "--mtp" => {
+                i += 1;
+                mtp_k = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArg("missing --mtp".into()))?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --mtp".into()))?;
+            }
             other => {
                 return Err(Error::InvalidArg(format!("unknown flag '{other}'")));
             }
@@ -216,6 +263,19 @@ pub fn run() -> Result<()> {
             if !c.ple_layer_ids.is_empty() {
                 println!("Qwen4 PLE:    layers={:?}", c.ple_layer_ids);
             }
+            if let Some(v) = &model.vision {
+                println!(
+                    "Vision ViT:   depth={}, hidden={}, heads={}, patch={}, merge={}",
+                    v.config.depth,
+                    v.config.hidden_size,
+                    v.config.num_heads,
+                    v.config.patch_size,
+                    v.config.spatial_merge_size
+                );
+            }
+            if let Some(m) = &model.mtp {
+                println!("MTP Drafter:  {} layer(s)", m.layers.len());
+            }
             Ok(())
         }
         "run" => {
@@ -225,24 +285,94 @@ pub fn run() -> Result<()> {
                 model.config.arch.name(),
                 model.backend.name()
             );
-            let prompt_ids = tok.encode(&prompt, false);
+            let mut prompt_ids = tok.encode(&prompt, false);
             let mut cache = model.new_cache(kv_type, ctx_size);
-            let (_, stats) = generate(&model, &tok, &mut cache, &prompt_ids, &sampling, |id| {
-                print!("{}", tok.decode(&[id], false));
-                let _ = std::io::stdout().flush();
-            })?;
-            println!();
-            eprintln!(
-                "[prefill: {} tok @ {:.1} tok/s | decode: {} tok @ {:.1} tok/s]",
-                stats.prompt_tokens,
-                stats.prefill_tok_s(),
-                stats.generated_tokens,
-                stats.decode_tok_s()
-            );
+            if let Some(img_p) = &image_path {
+                let vis = model.vision.as_ref().ok_or_else(|| {
+                    Error::Model("model has no vision encoder for --image".into())
+                })?;
+                let img = crate::media::image::RgbImage::load_file(img_p)?;
+                let (patches, thw) = crate::model::vision::preprocess_image_for_qwen(
+                    &img.data,
+                    img.width,
+                    img.height,
+                    &vis.config,
+                    448,
+                );
+                let merge = vis.config.spatial_merge_size;
+                let n_img_toks = (thw[0] * thw[1] * thw[2]) / (merge * merge);
+                let mut mm_ids = Vec::with_capacity(n_img_toks + prompt_ids.len() + 2);
+                mm_ids.push(model.config.vision_start_token_id);
+                mm_ids.resize(1 + n_img_toks, model.config.image_token_id);
+                mm_ids.push(model.config.vision_end_token_id);
+                mm_ids.extend_from_slice(&prompt_ids);
+                prompt_ids = mm_ids;
+                let _ = model.forward_multimodal(
+                    &prompt_ids,
+                    Some(&patches),
+                    &[thw],
+                    &mut cache,
+                    false,
+                )?;
+                // Continue greedy/sampled generation from the last token
+                let last_tok = *prompt_ids.last().unwrap_or(&0);
+                let (_, stats) = generate(&model, &tok, &mut cache, &[last_tok], &sampling, |id| {
+                    print!("{}", tok.decode(&[id], false));
+                    let _ = std::io::stdout().flush();
+                })?;
+                println!();
+                eprintln!(
+                    "[multimodal decode: {} tok @ {:.1} tok/s]",
+                    stats.generated_tokens,
+                    stats.decode_tok_s()
+                );
+                return Ok(());
+            }
+
+            if mtp_k > 0 && model.mtp.is_some() {
+                let (_, mstats) = generate_with_mtp(
+                    &model,
+                    &tok,
+                    &mut cache,
+                    &prompt_ids,
+                    sampling.max_new_tokens,
+                    mtp_k,
+                    |id| {
+                        print!("{}", tok.decode(&[id], false));
+                        let _ = std::io::stdout().flush();
+                    },
+                )?;
+                println!();
+                eprintln!(
+                    "[MTP k={mtp_k} | accepted {}/{} ({:.1}%) | prefill: {:.1} tok/s | decode: {:.1} tok/s]",
+                    mstats.total_accepted,
+                    mstats.total_drafted,
+                    if mstats.total_drafted > 0 {
+                        100.0 * mstats.total_accepted as f64 / mstats.total_drafted as f64
+                    } else {
+                        0.0
+                    },
+                    mstats.gen.prefill_tok_s(),
+                    mstats.gen.decode_tok_s()
+                );
+            } else {
+                let (_, stats) = generate(&model, &tok, &mut cache, &prompt_ids, &sampling, |id| {
+                    print!("{}", tok.decode(&[id], false));
+                    let _ = std::io::stdout().flush();
+                })?;
+                println!();
+                eprintln!(
+                    "[prefill: {} tok @ {:.1} tok/s | decode: {} tok @ {:.1} tok/s]",
+                    stats.prompt_tokens,
+                    stats.prefill_tok_s(),
+                    stats.generated_tokens,
+                    stats.decode_tok_s()
+                );
+            }
             Ok(())
         }
         "dump-logits" => {
-            let (model, _tok) = load_model_and_tokenizer(&model_path, backend)?;
+            let (model, tok) = load_model_and_tokenizer(&model_path, backend)?;
             let ids: Vec<u32> = tokens_csv
                 .split(',')
                 .filter(|s| !s.trim().is_empty())
@@ -258,8 +388,40 @@ pub fn run() -> Result<()> {
             let out_path = out_path.ok_or_else(|| Error::InvalidArg("--out is required".into()))?;
             let mut cache = model.new_cache(kv_type, ctx_size);
 
+            if mtp_k > 0 && model.mtp.is_some() {
+                let (gen_ids, mstats) = generate_with_mtp(
+                    &model,
+                    &tok,
+                    &mut cache,
+                    &ids,
+                    decode_steps.max(1),
+                    mtp_k,
+                    |_| {},
+                )?;
+                let mut out_txt = gen_ids
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out_txt.push_str(&format!(
+                    "\naccepted={}/{}",
+                    mstats.total_accepted, mstats.total_drafted
+                ));
+                std::fs::write(&out_path, out_txt)?;
+                return Ok(());
+            }
+
             let mut dumped: Vec<f32> = Vec::new();
-            let first_logits = model.forward(&ids, &mut cache, all_logits)?;
+            let first_logits = if let Some(pbin) = &pixels_bin {
+                let raw = std::fs::read(pbin)?;
+                let pixels: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                model.forward_multimodal(&ids, Some(&pixels), &grid_thw, &mut cache, all_logits)?
+            } else {
+                model.forward(&ids, &mut cache, all_logits)?
+            };
             dumped.extend_from_slice(&first_logits);
 
             // Optional greedy autoregressive KV-cached decode steps

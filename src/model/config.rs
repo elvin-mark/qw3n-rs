@@ -73,6 +73,22 @@ pub enum LayerType {
     IndexedAttention,
 }
 
+/// Vision encoder configuration for Qwen3.5 / Qwen4 multimodal models.
+#[derive(Debug, Clone)]
+pub struct VisionConfig {
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    pub in_channels: usize,
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub temporal_patch_size: usize,
+    pub out_hidden_size: usize,
+    pub num_position_embeddings: usize,
+    pub rope_theta: f64,
+}
+
 /// Unified model configuration for Qwen2.5, Qwen3, Qwen3-MoE, Qwen3.5, Qwen3.5-MoE, and Qwen4.
 #[derive(Debug, Clone)]
 pub struct QwenConfig {
@@ -91,6 +107,14 @@ pub struct QwenConfig {
     // RoPE
     pub rope_theta: f64,
     pub partial_rotary_factor: f64,
+    pub mrope_section: [usize; 3],
+
+    // Multimodal Vision (Qwen3.5 / Qwen4)
+    pub vision_config: Option<VisionConfig>,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+    pub vision_start_token_id: u32,
+    pub vision_end_token_id: u32,
 
     // Attention
     pub attention_bias: bool,
@@ -269,6 +293,73 @@ impl QwenConfig {
             .and_then(|v| v.as_f64())
             .unwrap_or_else(|| get_f64("partial_rotary_factor", default_prf));
 
+        let mrope_section = rope_params
+            .and_then(|rp| rp.get("mrope_section"))
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 3)
+            .map(|a| {
+                [
+                    a[0].as_usize().unwrap_or(11),
+                    a[1].as_usize().unwrap_or(11),
+                    a[2].as_usize().unwrap_or(10),
+                ]
+            })
+            .unwrap_or([11, 11, 10]);
+
+        let vision_config = root.get("vision_config").and_then(|vc| {
+            let depth = vc.get("depth").and_then(|v| v.as_usize())?;
+            let v_hidden = vc.get("hidden_size").and_then(|v| v.as_usize()).unwrap_or(1152);
+            let v_inter = vc
+                .get("intermediate_size")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(4304);
+            let v_heads = vc
+                .get("num_heads")
+                .or_else(|| vc.get("num_attention_heads"))
+                .and_then(|v| v.as_usize())
+                .unwrap_or(16);
+            let in_channels = vc.get("in_channels").and_then(|v| v.as_usize()).unwrap_or(3);
+            let patch_size = vc.get("patch_size").and_then(|v| v.as_usize()).unwrap_or(16);
+            let spatial_merge_size = vc
+                .get("spatial_merge_size")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(2);
+            let temporal_patch_size = vc
+                .get("temporal_patch_size")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(2);
+            let out_hidden_size = vc
+                .get("out_hidden_size")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(hidden_size);
+            let num_position_embeddings = vc
+                .get("num_position_embeddings")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(2304);
+            let v_theta = vc
+                .get("rope_parameters")
+                .and_then(|rp| rp.get("rope_theta"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10000.0);
+            Some(VisionConfig {
+                depth,
+                hidden_size: v_hidden,
+                intermediate_size: v_inter,
+                num_heads: v_heads,
+                in_channels,
+                patch_size,
+                spatial_merge_size,
+                temporal_patch_size,
+                out_hidden_size,
+                num_position_embeddings,
+                rope_theta: v_theta,
+            })
+        });
+        let image_token_id = get_usize("image_token_id", 248056) as u32;
+        let video_token_id = get_usize("video_token_id", 248057) as u32;
+        let vision_start_token_id = get_usize("vision_start_token_id", 248053) as u32;
+        let vision_end_token_id = get_usize("vision_end_token_id", 248054) as u32;
+
         let attention_bias = get_bool(
             "attention_bias",
             matches!(arch, QwenArch::Qwen2 | QwenArch::Qwen2Moe),
@@ -431,6 +522,12 @@ impl QwenConfig {
             tie_word_embeddings,
             rope_theta,
             partial_rotary_factor,
+            mrope_section,
+            vision_config,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            vision_end_token_id,
             attention_bias,
             has_qk_norm,
             has_attn_output_gate,
@@ -563,6 +660,12 @@ impl QwenConfig {
             tie_word_embeddings,
             rope_theta,
             partial_rotary_factor,
+            mrope_section: [11, 11, 10],
+            vision_config: None,
+            image_token_id: 248056,
+            video_token_id: 248057,
+            vision_start_token_id: 248053,
+            vision_end_token_id: 248054,
             attention_bias,
             has_qk_norm,
             has_attn_output_gate,

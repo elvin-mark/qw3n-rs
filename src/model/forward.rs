@@ -55,25 +55,37 @@ fn grouped_rmsnorm(x: &[f32], w: &[f32], seq_len: usize, total_dim: usize, group
     out
 }
 
-/// Apply partial or full RoPE in-place on `[seq_len, num_heads, head_dim]` using `inv_freq[0..rotary_dim/2]`.
-fn apply_rope_partial(
+/// Apply partial or full 3D mRoPE in-place on `[seq_len, num_heads, head_dim]`.
+/// When all 3 coordinates of `positions_3d[t]` are equal, this reduces identically to 1D RoPE.
+/// Otherwise it applies Qwen3.5/Qwen4 interleaved frequency recomposition (`mrope_section`).
+pub(crate) fn apply_mrope_3d(
     x: &mut [f32],
     inv_freq: &[f32],
+    mrope_section: [usize; 3],
     seq_len: usize,
     num_heads: usize,
     head_dim: usize,
-    positions: &[usize],
+    positions_3d: &[[usize; 3]],
 ) {
     let half_rot = inv_freq.len();
     if half_rot == 0 {
         return;
     }
+    let h_len = mrope_section[1] * 3;
+    let w_len = mrope_section[2] * 3;
     for t in 0..seq_len {
-        let pos = positions[t] as f32;
+        let [pt, ph, pw] = positions_3d[t];
         for h in 0..num_heads {
             let base = (t * num_heads + h) * head_dim;
             for i in 0..half_rot {
-                let angle = pos * inv_freq[i];
+                let pos = if i % 3 == 1 && i < h_len {
+                    ph
+                } else if i % 3 == 2 && i < w_len {
+                    pw
+                } else {
+                    pt
+                };
+                let angle = (pos as f32) * inv_freq[i];
                 let (s, c) = angle.sin_cos();
                 let x0 = x[base + i];
                 let x1 = x[base + half_rot + i];
@@ -82,6 +94,54 @@ fn apply_rope_partial(
             }
         }
     }
+}
+
+/// Compute 3D `[T, H, W]` mRoPE position IDs and `rope_delta` matching HuggingFace `get_rope_index`.
+pub fn compute_mrope_positions(
+    input_ids: &[u32],
+    image_grid_thw: &[[usize; 3]],
+    image_token_id: u32,
+    spatial_merge_size: usize,
+) -> (Vec<[usize; 3]>, isize) {
+    let n = input_ids.len();
+    let mut pos_3d = Vec::with_capacity(n);
+    let mut cur_pos = 0usize;
+    let mut img_idx = 0usize;
+    let mut max_pos = 0usize;
+
+    let mut i = 0usize;
+    while i < n {
+        if input_ids[i] == image_token_id {
+            let start = i;
+            while i < n && input_ids[i] == image_token_id {
+                i += 1;
+            }
+            let &[gt, gh, gw] = &image_grid_thw[img_idx];
+            img_idx += 1;
+            let llm_t = gt;
+            let llm_h = gh / spatial_merge_size;
+            let llm_w = gw / spatial_merge_size;
+            debug_assert_eq!(i - start, llm_t * llm_h * llm_w);
+            for t in 0..llm_t {
+                for r in 0..llm_h {
+                    for c in 0..llm_w {
+                        let p = [cur_pos + t, cur_pos + r, cur_pos + c];
+                        max_pos = max_pos.max(p[0]).max(p[1]).max(p[2]);
+                        pos_3d.push(p);
+                    }
+                }
+            }
+            cur_pos += gh.max(gw) / spatial_merge_size;
+        } else {
+            let p = [cur_pos, cur_pos, cur_pos];
+            max_pos = max_pos.max(cur_pos);
+            pos_3d.push(p);
+            cur_pos += 1;
+            i += 1;
+        }
+    }
+    let delta = (max_pos as isize) + 1 - (n as isize);
+    (pos_3d, delta)
 }
 
 /// L2-normalize a slice with `eps = 1e-6` matching FLA / HuggingFace `l2norm`.
@@ -173,15 +233,117 @@ impl QwenModel {
         Ok(self.backend.argmax_linear(last, &self.lm_head))
     }
 
+    /// Run multimodal forward pass with pre-encoded or raw image patches, scattering visual
+    /// embeddings into `image_token_id` positions and applying 3D mRoPE `[T, H, W]`.
+    pub fn forward_multimodal(
+        &self,
+        input_ids: &[u32],
+        pixel_values: Option<&[f32]>,
+        image_grid_thw: &[[usize; 3]],
+        cache: &mut QwenCache,
+        all_logits: bool,
+    ) -> Result<Vec<f32>> {
+        if input_ids.is_empty() {
+            return Err(Error::InvalidArg("input_ids must not be empty".into()));
+        }
+        let h_dim = self.config.hidden_size;
+        let seq_len = input_ids.len();
+        let mut embeds = self.embed_tokens.lookup(input_ids);
+
+        let pos_3d = if let (Some(pixels), Some(vis)) = (pixel_values, &self.vision) {
+            if !image_grid_thw.is_empty() {
+                let img_embeds = vis.encode(pixels, image_grid_thw, &self.backend)?;
+                let mut img_tok = 0usize;
+                for (t, &id) in input_ids.iter().enumerate() {
+                    if id == self.config.image_token_id {
+                        let dst = &mut embeds[t * h_dim..(t + 1) * h_dim];
+                        let src = &img_embeds[img_tok * h_dim..(img_tok + 1) * h_dim];
+                        dst.copy_from_slice(src);
+                        img_tok += 1;
+                    }
+                }
+                let (p3, delta) = compute_mrope_positions(
+                    input_ids,
+                    image_grid_thw,
+                    self.config.image_token_id,
+                    vis.config.spatial_merge_size,
+                );
+                cache.rope_delta = delta;
+                p3
+            } else {
+                let past = cache.seq_len;
+                (0..seq_len)
+                    .map(|t| {
+                        let p = ((past + t) as isize + cache.rope_delta).max(0) as usize;
+                        [p, p, p]
+                    })
+                    .collect()
+            }
+        } else {
+            let past = cache.seq_len;
+            (0..seq_len)
+                .map(|t| {
+                    let p = ((past + t) as isize + cache.rope_delta).max(0) as usize;
+                    [p, p, p]
+                })
+                .collect()
+        };
+
+        let hidden = self.forward_hidden_with_embeds(input_ids, embeds, &pos_3d, cache)?;
+        if all_logits {
+            Ok(self.backend.linear(&hidden, &self.lm_head, None, seq_len))
+        } else {
+            let last = &hidden[(seq_len - 1) * h_dim..seq_len * h_dim];
+            Ok(self.backend.linear(last, &self.lm_head, None, 1))
+        }
+    }
+
+    /// Run forward pass returning `(all_logits, all_hidden)` for lossless MTP verification.
+    pub fn forward_with_hidden(
+        &self,
+        input_ids: &[u32],
+        cache: &mut QwenCache,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let seq_len = input_ids.len();
+        let hidden = self.forward_hidden_public(input_ids, cache)?;
+        let logits = self.backend.linear(&hidden, &self.lm_head, None, seq_len);
+        Ok((logits, hidden))
+    }
+
     /// Core hidden-state forward pass supporting ALL Qwen architectures (Qwen2.5 → Qwen4-35B-A3B).
-    pub(crate) fn forward_hidden_public(&self, input_ids: &[u32], cache: &mut QwenCache) -> Result<Vec<f32>> {
+    pub(crate) fn forward_hidden_public(
+        &self,
+        input_ids: &[u32],
+        cache: &mut QwenCache,
+    ) -> Result<Vec<f32>> {
+        let seq_len = input_ids.len();
+        let past_len = cache.seq_len;
+        let embeds = self.embed_tokens.lookup(input_ids);
+        let pos_3d: Vec<[usize; 3]> = (0..seq_len)
+            .map(|t| {
+                let p = ((past_len + t) as isize + cache.rope_delta).max(0) as usize;
+                [p, p, p]
+            })
+            .collect();
+        self.forward_hidden_with_embeds(input_ids, embeds, &pos_3d, cache)
+    }
+
+    fn forward_hidden_with_embeds(
+        &self,
+        input_ids: &[u32],
+        embeds: Vec<f32>,
+        pos_3d: &[[usize; 3]],
+        cache: &mut QwenCache,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.config;
         let seq_len = input_ids.len();
         let past_len = cache.seq_len;
         let h_dim = cfg.hidden_size;
         let hc_count = cfg.hc_count;
 
-        let embeds = self.embed_tokens.lookup(input_ids);
+        cache.history_pos_3d.extend_from_slice(pos_3d);
+        let full_pos_3d = cache.history_pos_3d.clone();
+
         // For Qwen4 Hyper-Connections, expand [T, H] -> [T, hc_count * H] by repeating each token's embedding.
         let mut hidden = if hc_count > 1 {
             let mut exp = vec![0.0f32; seq_len * hc_count * h_dim];
@@ -213,11 +375,17 @@ impl QwenModel {
                 let (mixed, inj_weights) = self.run_hc(attn_hc, &hidden, seq_len);
                 let sub_out = match &layer.mixer {
                     TokenMixer::LinearAttn(lin) => {
-                        self.run_gated_deltanet(lin, &mixed, lcache, seq_len)
+                        self.run_gated_deltanet_pub(lin, &mixed, lcache, seq_len)
                     }
-                    TokenMixer::FullAttn(attn) => {
-                        self.run_full_attention(attn, &mixed, lcache, seq_len, past_len)
-                    }
+                    TokenMixer::FullAttn(attn) => self.run_full_attention_with_pos(
+                        attn,
+                        &mixed,
+                        lcache,
+                        seq_len,
+                        past_len,
+                        pos_3d,
+                        &full_pos_3d,
+                    ),
                 };
                 inject_hc_residual(&mut hidden, &sub_out, &inj_weights, seq_len, hc_count, h_dim);
             } else {
@@ -227,11 +395,17 @@ impl QwenModel {
                     .rmsnorm(&hidden, Some(norm_w), seq_len, h_dim, cfg.rms_norm_eps);
                 let sub_out = match &layer.mixer {
                     TokenMixer::LinearAttn(lin) => {
-                        self.run_gated_deltanet(lin, &normed, lcache, seq_len)
+                        self.run_gated_deltanet_pub(lin, &normed, lcache, seq_len)
                     }
-                    TokenMixer::FullAttn(attn) => {
-                        self.run_full_attention(attn, &normed, lcache, seq_len, past_len)
-                    }
+                    TokenMixer::FullAttn(attn) => self.run_full_attention_with_pos(
+                        attn,
+                        &normed,
+                        lcache,
+                        seq_len,
+                        past_len,
+                        pos_3d,
+                        &full_pos_3d,
+                    ),
                 };
                 for (dst, &src) in hidden.iter_mut().zip(sub_out.iter()) {
                     *dst += src;
@@ -241,14 +415,14 @@ impl QwenModel {
             // 3. FFN / MoE sub-layer
             if let Some(mlp_hc) = &layer.mlp_hc {
                 let (mixed, inj_weights) = self.run_hc(mlp_hc, &hidden, seq_len);
-                let sub_out = self.run_ffn(&layer.ffn, &mixed, seq_len);
+                let sub_out = self.run_ffn_pub(&layer.ffn, &mixed, seq_len);
                 inject_hc_residual(&mut hidden, &sub_out, &inj_weights, seq_len, hc_count, h_dim);
             } else {
                 let norm_w = &layer.post_attention_layernorm.as_ref().unwrap().host;
                 let normed = self
                     .backend
                     .rmsnorm(&hidden, Some(norm_w), seq_len, h_dim, cfg.rms_norm_eps);
-                let sub_out = self.run_ffn(&layer.ffn, &normed, seq_len);
+                let sub_out = self.run_ffn_pub(&layer.ffn, &normed, seq_len);
                 for (dst, &src) in hidden.iter_mut().zip(sub_out.iter()) {
                     *dst += src;
                 }
@@ -513,7 +687,7 @@ impl QwenModel {
     }
 
     /// Gated DeltaNet linear attention (`Qwen3_5MoeGatedDeltaNet` / `Qwen4ExpTextGatedDeltaNet`).
-    fn run_gated_deltanet(
+    pub(crate) fn run_gated_deltanet_pub(
         &self,
         lin: &LinearAttnLayer,
         x: &[f32],
@@ -660,14 +834,17 @@ impl QwenModel {
         self.backend.linear(&core_out, &lin.out_proj, None, seq_len)
     }
 
-    /// Standard, Gated (Qwen3.5), or QSA-Indexed (Qwen4) Grouped-Query Attention.
-    fn run_full_attention(
+    /// Standard, Gated (Qwen3.5), or QSA-Indexed (Qwen4) Grouped-Query Attention with 3D mRoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_full_attention_with_pos(
         &self,
         attn: &FullAttnLayer,
         x: &[f32],
         lcache: &mut LayerCache,
         seq_len: usize,
         past_len: usize,
+        pos_3d: &[[usize; 3]],
+        full_pos_3d: &[[usize; 3]],
     ) -> Vec<f32> {
         let cfg = &self.config;
         let nh = cfg.num_attention_heads;
@@ -678,7 +855,7 @@ impl QwenModel {
 
         // 0. Optional Qwen4 QSA Indexer -> sparse allowed-key mask `[seq_len, total_kv]`
         let qsa_mask = attn.indexer.as_ref().map(|idx| {
-            self.run_qsa_indexer(idx, x, lcache, seq_len, past_len)
+            self.run_qsa_indexer(idx, x, lcache, seq_len, past_len, pos_3d, full_pos_3d)
         });
 
         // 1. Q, K, V projections (with optional Qwen2.5 biases, and optional Qwen3.5/Qwen4 Q+gate split)
@@ -731,10 +908,9 @@ impl QwenModel {
                 .rmsnorm(&k, Some(&kn.host), seq_len * nkvh, hd, eps);
         }
 
-        // 3. RoPE (full or partial)
-        let positions: Vec<usize> = (past_len..past_len + seq_len).collect();
-        apply_rope_partial(&mut q, inv_freq, seq_len, nh, hd, &positions);
-        apply_rope_partial(&mut k, inv_freq, seq_len, nkvh, hd, &positions);
+        // 3. RoPE / 3D mRoPE (full or partial)
+        apply_mrope_3d(&mut q, inv_freq, cfg.mrope_section, seq_len, nh, hd, pos_3d);
+        apply_mrope_3d(&mut k, inv_freq, cfg.mrope_section, seq_len, nkvh, hd, pos_3d);
 
         // 4. Append to KV cache
         lcache.append_cpu_kv(&k, &v, seq_len);
@@ -786,6 +962,7 @@ impl QwenModel {
 
     /// Qwen4 QSA block-pooled token indexer (`Qwen4ExpTextQSAIndexer`).
     /// Returns a boolean mask `[seq_len * total_kv]` indicating which KV positions are selected.
+    #[allow(clippy::too_many_arguments)]
     fn run_qsa_indexer(
         &self,
         idx: &QsaIndexerLayer,
@@ -793,6 +970,8 @@ impl QwenModel {
         lcache: &mut LayerCache,
         seq_len: usize,
         past_len: usize,
+        pos_3d: &[[usize; 3]],
+        full_pos_3d: &[[usize; 3]],
     ) -> Vec<bool> {
         let cfg = &self.config;
         let n_heads = cfg.indexer_n_heads;
@@ -815,12 +994,11 @@ impl QwenModel {
             new_raw_k[t * hd..(t + 1) * hd].copy_from_slice(&row[q_stride..total_stride]);
         }
 
-        // 2. Q norm + partial RoPE
+        // 2. Q norm + partial 3D mRoPE
         q = self
             .backend
             .rmsnorm(&q, Some(&idx.q_layernorm), seq_len * n_heads, hd, eps);
-        let cur_pos: Vec<usize> = (past_len..past_len + seq_len).collect();
-        apply_rope_partial(&mut q, inv_freq, seq_len, n_heads, hd, &cur_pos);
+        apply_mrope_3d(&mut q, inv_freq, cfg.mrope_section, seq_len, n_heads, hd, pos_3d);
 
         // 3. Append raw keys to indexer cache
         lcache.indexer_raw_keys.extend_from_slice(&new_raw_k);
@@ -837,10 +1015,15 @@ impl QwenModel {
 
             if num_blocks > 0 {
                 let mut pooled = vec![0.0f32; num_blocks * hd];
-                let mut block_starts = Vec::with_capacity(num_blocks);
+                let mut block_starts_3d = Vec::with_capacity(num_blocks);
                 for b in 0..num_blocks {
                     let start = b * ratio;
-                    block_starts.push(start);
+                    block_starts_3d.push(
+                        full_pos_3d
+                            .get(start)
+                            .copied()
+                            .unwrap_or([start, start, start]),
+                    );
                     let p_dst = &mut pooled[b * hd..(b + 1) * hd];
                     for r in 0..ratio {
                         let rk = &lcache.indexer_raw_keys[(start + r) * hd..(start + r + 1) * hd];
@@ -856,7 +1039,15 @@ impl QwenModel {
                 let mut block_k =
                     self.backend
                         .rmsnorm(&pooled, Some(&idx.k_layernorm), num_blocks, hd, eps);
-                apply_rope_partial(&mut block_k, inv_freq, num_blocks, 1, hd, &block_starts);
+                apply_mrope_3d(
+                    &mut block_k,
+                    inv_freq,
+                    cfg.mrope_section,
+                    num_blocks,
+                    1,
+                    hd,
+                    &block_starts_3d,
+                );
 
                 // Score each block: sum_h(relu(q[t, h] . block_k[b])) / sqrt(hd)
                 let mut scores: Vec<(usize, f32)> = (0..num_blocks)
@@ -896,7 +1087,7 @@ impl QwenModel {
         mask
     }
 
-    fn run_ffn(&self, ffn: &FeedForward, x: &[f32], seq_len: usize) -> Vec<f32> {
+    pub(crate) fn run_ffn_pub(&self, ffn: &FeedForward, x: &[f32], seq_len: usize) -> Vec<f32> {
         match ffn {
             FeedForward::Dense(mlp) => self.run_dense_mlp(mlp, x, seq_len),
             FeedForward::Moe(moe) => self.run_moe(moe, x, seq_len),

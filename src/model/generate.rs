@@ -223,3 +223,133 @@ pub fn generate(
         },
     ))
 }
+
+#[derive(Debug, Clone)]
+pub struct MtpStats {
+    pub gen: GenerateStats,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+}
+
+fn argmax_slice(s: &[f32]) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in s.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i as u32;
+        }
+    }
+    best_i
+}
+
+/// Lossless greedy speculative decoding using the model's `mtp` drafter (`K+1` single-pass
+/// verification). Output token sequence is bit-identical to standard greedy decoding!
+pub fn generate_with_mtp(
+    model: &QwenModel,
+    tokenizer: &Tokenizer,
+    cache: &mut QwenCache,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    draft_k: usize,
+    mut on_token: impl FnMut(u32),
+) -> Result<(Vec<u32>, MtpStats)> {
+    let mut mtp_cache = crate::model::mtp::MtpCache::new(model, cache.kv_type);
+    let vocab = model.config.vocab_size;
+    let h_dim = model.config.hidden_size;
+    let k_draft = draft_k.max(1);
+
+    let t0 = Instant::now();
+    let (prefill_logits, prefill_hidden) = model.forward_with_hidden(prompt_ids, cache)?;
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut cur_tok = argmax_slice(&prefill_logits[(prompt_ids.len() - 1) * vocab..]);
+    let mut cur_hidden = prefill_hidden[(prompt_ids.len() - 1) * h_dim..].to_vec();
+
+    let mut generated = Vec::new();
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+
+    let t1 = Instant::now();
+    while generated.len() < max_new_tokens {
+        if tokenizer.is_eos(cur_tok) {
+            break;
+        }
+        generated.push(cur_tok);
+        on_token(cur_tok);
+        if generated.len() >= max_new_tokens {
+            break;
+        }
+
+        let rem = max_new_tokens - generated.len();
+        let step_k = k_draft.min(rem);
+        let base_pos = cache.seq_len;
+        let mtp_base = mtp_cache.seq_len;
+
+        // 1. Draft `step_k` speculative tokens
+        let drafted = model.mtp_draft_k(cur_tok, &cur_hidden, &mut mtp_cache, base_pos, step_k)?;
+        total_drafted += drafted.len();
+
+        // 2. Snapshot state (needed for hybrid DeltaNet/PLE rollback) and run single K+1 verification
+        let snap = cache.snapshot_for_rollback();
+        let mut verify_ids = Vec::with_capacity(1 + drafted.len());
+        verify_ids.push(cur_tok);
+        verify_ids.extend_from_slice(&drafted);
+
+        let (v_logits, v_hidden) = model.forward_with_hidden(&verify_ids, cache)?;
+
+        // 3. Accept longest matching prefix + 1 bonus/correction token from target model
+        let mut accepted = 0usize;
+        let mut bonus_tok = argmax_slice(&v_logits[0..vocab]);
+        while accepted < drafted.len() && bonus_tok == drafted[accepted] {
+            if tokenizer.is_eos(bonus_tok) {
+                break;
+            }
+            generated.push(bonus_tok);
+            on_token(bonus_tok);
+            accepted += 1;
+            if generated.len() >= max_new_tokens {
+                break;
+            }
+            bonus_tok = argmax_slice(&v_logits[accepted * vocab..(accepted + 1) * vocab]);
+        }
+        total_accepted += accepted;
+
+        // 4. Rollback target & MTP caches if any draft token was rejected
+        let keep_new = accepted + 1; // `cur_tok` + `accepted` verified draft tokens
+        if keep_new < verify_ids.len() {
+            let has_recurrent = model.config.layer_types.iter().any(|&lt| {
+                lt == crate::model::config::LayerType::LinearAttention
+            }) || !model.config.ple_layer_ids.is_empty();
+            if has_recurrent {
+                // Exact state replay for recurrent DeltaNet / PLE layers
+                cache.restore_snapshot(snap);
+                let replay_ids = &verify_ids[..keep_new];
+                let (_, r_hidden) = model.forward_with_hidden(replay_ids, cache)?;
+                cur_hidden = r_hidden[(keep_new - 1) * h_dim..keep_new * h_dim].to_vec();
+            } else {
+                cache.truncate_kv(base_pos + keep_new);
+                cur_hidden = v_hidden[(keep_new - 1) * h_dim..keep_new * h_dim].to_vec();
+            }
+            mtp_cache.truncate_to(mtp_base + accepted);
+        } else {
+            cur_hidden = v_hidden[(keep_new - 1) * h_dim..keep_new * h_dim].to_vec();
+        }
+        cur_tok = bonus_tok;
+    }
+    let decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    Ok((
+        generated.clone(),
+        MtpStats {
+            gen: GenerateStats {
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: generated.len(),
+                prefill_ms,
+                decode_ms,
+            },
+            total_drafted,
+            total_accepted,
+        },
+    ))
+}

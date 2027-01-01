@@ -271,6 +271,28 @@ pub struct QwenCache {
     /// GPU KV cache length tracked for GPU-resident sessions (CUDA/Metal/Vulkan).
     pub gpu_kv_len: usize,
     pub gpu_kv_cap: usize,
+    /// Multimodal 3D mRoPE delta (`max_pos + 1 - seq_len`) applied to subsequent decode tokens.
+    pub rope_delta: isize,
+    /// Full 3D `[T, H, W]` position history (used by Qwen4 QSA Indexer on multimodal prompts).
+    pub history_pos_3d: Vec<[usize; 3]>,
+}
+
+/// Lightweight snapshot of recurrent/conv/indexer state for lossless MTP rollback.
+pub struct LayerStateSnapshot {
+    pub conv_state: Vec<f32>,
+    pub recurrent_state: Vec<f32>,
+    pub has_linear_state: bool,
+    pub indexer_raw_keys_len: usize,
+    pub ple_conv_state: Vec<f32>,
+    pub ple_ngram_context: Vec<i64>,
+    pub has_ple_state: bool,
+}
+
+pub struct CacheRollbackSnapshot {
+    pub seq_len: usize,
+    pub rope_delta: isize,
+    pub history_pos_3d_len: usize,
+    pub layers: Vec<LayerStateSnapshot>,
 }
 
 impl QwenCache {
@@ -287,12 +309,93 @@ impl QwenCache {
             eos_id,
             gpu_kv_len: 0,
             gpu_kv_cap: 0,
+            rope_delta: 0,
+            history_pos_3d: Vec::new(),
+        }
+    }
+
+    pub fn snapshot_for_rollback(&self) -> CacheRollbackSnapshot {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| LayerStateSnapshot {
+                conv_state: l.conv_state.clone(),
+                recurrent_state: l.recurrent_state.clone(),
+                has_linear_state: l.has_linear_state,
+                indexer_raw_keys_len: l.indexer_raw_keys.len(),
+                ple_conv_state: l.ple_conv_state.clone(),
+                ple_ngram_context: l.ple_ngram_context.clone(),
+                has_ple_state: l.has_ple_state,
+            })
+            .collect();
+        CacheRollbackSnapshot {
+            seq_len: self.seq_len,
+            rope_delta: self.rope_delta,
+            history_pos_3d_len: self.history_pos_3d.len(),
+            layers,
+        }
+    }
+
+    /// Truncate KV caches back to `new_seq_len` (for lossless MTP verification rollback).
+    pub fn truncate_kv(&mut self, new_seq_len: usize) {
+        if new_seq_len >= self.seq_len {
+            return;
+        }
+        self.seq_len = new_seq_len;
+        self.gpu_kv_len = new_seq_len;
+        self.history_pos_3d.truncate(new_seq_len);
+        for l in &mut self.layers {
+            if l.kv_len > new_seq_len {
+                l.kv_len = new_seq_len;
+                let hd = l.head_dim;
+                let nkvh = l.num_kv_heads;
+                match &mut l.cpu_kv {
+                    CpuKvData::F32 { k, v } => {
+                        k.truncate(new_seq_len * nkvh * hd);
+                        v.truncate(new_seq_len * nkvh * hd);
+                    }
+                    CpuKvData::F16 { k, v } => {
+                        k.truncate(new_seq_len * nkvh * hd);
+                        v.truncate(new_seq_len * nkvh * hd);
+                    }
+                    CpuKvData::Q8_0 { k, v } => {
+                        let tok_bytes = nkvh * (hd / 32) * 34;
+                        k.truncate(new_seq_len * tok_bytes);
+                        v.truncate(new_seq_len * tok_bytes);
+                    }
+                }
+            }
+            let idx_hd = if l.indexer_raw_keys.is_empty() || self.seq_len == 0 {
+                0
+            } else {
+                l.indexer_raw_keys.len() / (new_seq_len.max(1))
+            };
+            if idx_hd > 0 && l.indexer_raw_keys.len() > new_seq_len * idx_hd {
+                l.indexer_raw_keys.truncate(new_seq_len * idx_hd);
+            }
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: CacheRollbackSnapshot) {
+        self.truncate_kv(snap.seq_len);
+        self.rope_delta = snap.rope_delta;
+        self.history_pos_3d.truncate(snap.history_pos_3d_len);
+        for (l, ls) in self.layers.iter_mut().zip(snap.layers.into_iter()) {
+            l.conv_state = ls.conv_state;
+            l.recurrent_state = ls.recurrent_state;
+            l.has_linear_state = ls.has_linear_state;
+            l.indexer_raw_keys.truncate(ls.indexer_raw_keys_len);
+            l.ple_conv_state = ls.ple_conv_state;
+            l.ple_ngram_context = ls.ple_ngram_context;
+            l.has_ple_state = ls.has_ple_state;
         }
     }
 
     pub fn reset(&mut self) {
         self.seq_len = 0;
         self.gpu_kv_len = 0;
+        self.rope_delta = 0;
+        self.history_pos_3d.clear();
         for layer in &mut self.layers {
             layer.reset(self.eos_id);
         }

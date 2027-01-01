@@ -30,10 +30,12 @@ cargo build --release
 # Inspect model architecture
 ./target/release/qw3n info --model /path/to/qwen-model
 
-# Run generation
+# Run generation (with optional image input and/or MTP speculative decoding)
 ./target/release/qw3n run \
   --model /path/to/qwen-model \
-  --prompt "Explain mixture of experts in one paragraph." \
+  --prompt "Describe this image." \
+  --image /path/to/photo.jpg \
+  --mtp 3 \
   --device auto \
   --kv-type f16 \
   --max-tokens 128
@@ -48,4 +50,7 @@ cargo test
 # Cross-validate dummy Qwen2.5, Qwen3, Qwen3-MoE, Qwen3.5-35B-A3B, and Qwen4-35B-A3B
 # against official HuggingFace `transformers` PyTorch on both CPU and Vulkan GPU
 python3 scripts/cross_validate.py
+
+# Cross-validate Multimodal Vision + 3D mRoPE (Qwen3.5-VL & Qwen4-VL) and lossless MTP
+python3 scripts/cross_validate_multimodal_mtp.py
 ```

@@ -6,6 +6,8 @@ pub mod forward;
 pub mod generate;
 pub mod loader;
 pub mod metal_forward;
+pub mod mtp;
+pub mod vision;
 pub mod vulkan_forward;
 
 use crate::backend::cuda::CudaBuffer;
@@ -159,6 +161,8 @@ pub struct QwenModel {
     pub final_hc_mixer: Option<HyperConnectionLayer>,
     pub lm_head: WeightMatrix,
     pub inv_freq: GpuVec,
+    pub vision: Option<vision::QwenVisionModel>,
+    pub mtp: Option<mtp::QwenMtpDrafter>,
 }
 
 impl QwenModel {
