@@ -35,7 +35,10 @@ cargo build --release
 # Inspect model architecture (accepts local path, alias, or org/repo[:QUANT])
 ./target/release/qw3n info --model qwen3-8b
 
-# Run generation (with optional image input, sidecar --mmproj / --mtp-model, and --mtp)
+# Interactive multi-turn ChatML REPL (with /image, /think, /reset, /stats)
+./target/release/qw3n chat --model qwen3-8b --think
+
+# Run single-shot generation (with optional image input, sidecar --mmproj / --mtp-model, and --mtp)
 ./target/release/qw3n run \
   --model qwen4-35b-a3b \
   --prompt "Describe this image." \

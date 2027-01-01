@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod chat;
 pub mod cli;
 pub mod error;
 pub mod formats;

@@ -25,6 +25,7 @@ fn usage() {
         "qw3n — Zero-dependency pure-Rust Qwen inference engine (Qwen2.5 -> Qwen4-35B-A3B)\n\n\
          USAGE:\n\
            qw3n run --model <SPEC|DIR|GGUF> --prompt <TEXT> [OPTIONS]\n\
+           qw3n chat --model <SPEC|DIR|GGUF> [--system TEXT] [--think] [OPTIONS]\n\
            qw3n pull <SPEC> [--quant Q4_K_M] [--no-mmproj] [--list] [--force]\n\
            qw3n dump-logits --model <SPEC|DIR|GGUF> --tokens <CSV> --out <PATH> [OPTIONS]\n\
            qw3n info --model <SPEC|DIR|GGUF>\n\n\
@@ -40,7 +41,10 @@ fn usage() {
            --top-k N                                 Top-k sampling (default: 40)\n\
            --top-p F                                 Top-p nucleus sampling (default: 0.95)\n\
            --threads N                               CPU thread count\n\
-           --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run\n\
+           --system TEXT                             Initial system prompt (for chat)\n\
+           --think                                   Enable Qwen thinking mode (for chat)\n\
+           --no-color                                Disable ANSI colors (for chat)\n\
+           --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run/chat\n\
            --mmproj SPEC|PATH                        Sidecar vision projector (alias, HF spec, .gguf, .safetensors, or dir)\n\
            --no-mmproj                               Skip auto-attaching companion mmproj for aliases/HF specs\n\
            --mtp K                                   Enable MTP speculative decoding with K draft tokens\n\
@@ -79,6 +83,9 @@ pub fn run() -> Result<()> {
     let mut pixels_bin: Option<PathBuf> = None;
     let mut grid_thw: Vec<[usize; 3]> = Vec::new();
     let mut mtp_k: usize = 0;
+    let mut system_prompt: Option<String> = None;
+    let mut think = false;
+    let mut no_color = false;
     let mut sampling = SamplingParams::default();
 
     let mut i = 2;
@@ -243,6 +250,20 @@ pub fn run() -> Result<()> {
                     .parse()
                     .map_err(|_| Error::InvalidArg("invalid --mtp".into()))?;
             }
+            "--system" => {
+                i += 1;
+                system_prompt = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --system".into()))?
+                        .clone(),
+                );
+            }
+            "--think" => {
+                think = true;
+            }
+            "--no-color" => {
+                no_color = true;
+            }
             other => {
                 return Err(Error::InvalidArg(format!("unknown flag '{other}'")));
             }
@@ -332,6 +353,23 @@ pub fn run() -> Result<()> {
                 println!("MTP Drafter:  {} layer(s)", m.layers.len());
             }
             Ok(())
+        }
+        "chat" => {
+            let (model, tok) = load_with_sidecars(backend)?;
+            crate::chat::run_chat(
+                &model,
+                &tok,
+                crate::chat::ChatOptions {
+                    system_prompt,
+                    think,
+                    no_color,
+                    kv_type,
+                    ctx_size,
+                    mtp_k,
+                    initial_image: image_path,
+                    sampling,
+                },
+            )
         }
         "run" => {
             let (model, tok) = load_with_sidecars(backend)?;
