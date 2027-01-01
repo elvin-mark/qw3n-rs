@@ -27,14 +27,17 @@ Built from scratch with zero external Cargo dependencies (`[dependencies]` is em
 # Build optimized release binary (compiles Vulkan SPIR-V shaders if glslc/glslangValidator is present)
 cargo build --release
 
-# Inspect model architecture
-./target/release/qw3n info --model /path/to/qwen-model
+# Pull a model from HuggingFace via built-in alias (cached in ~/.cache/qw3n/models)
+./target/release/qw3n pull qwen3-8b
+./target/release/qw3n pull qwen3.5-35b-a3b
+./target/release/qw3n pull qwen4-35b-a3b:Q4_K_M
+
+# Inspect model architecture (accepts local path, alias, or org/repo[:QUANT])
+./target/release/qw3n info --model qwen3-8b
 
 # Run generation (with optional image input, sidecar --mmproj / --mtp-model, and --mtp)
 ./target/release/qw3n run \
-  --model /path/to/qwen-model.gguf \
-  --mmproj /path/to/mmproj.gguf \
-  --mtp-model /path/to/mtp.safetensors \
+  --model qwen4-35b-a3b \
   --prompt "Describe this image." \
   --image /path/to/photo.jpg \
   --mtp 3 \

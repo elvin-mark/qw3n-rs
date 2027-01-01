@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::backend::{Backend, DevicePreference};
 use crate::error::{Error, Result};
+use crate::hub;
 use crate::model::cache::KvCacheType;
 use crate::model::generate::{generate, generate_with_mtp, SamplingParams};
 use crate::model::loader::load_model_and_tokenizer;
@@ -23,9 +24,13 @@ fn usage() {
     eprintln!(
         "qw3n — Zero-dependency pure-Rust Qwen inference engine (Qwen2.5 -> Qwen4-35B-A3B)\n\n\
          USAGE:\n\
-           qw3n run --model <DIR|GGUF> --prompt <TEXT> [OPTIONS]\n\
-           qw3n dump-logits --model <DIR|GGUF> --tokens <CSV> --out <PATH> [OPTIONS]\n\
-           qw3n info --model <DIR|GGUF>\n\n\
+           qw3n run --model <SPEC|DIR|GGUF> --prompt <TEXT> [OPTIONS]\n\
+           qw3n pull <SPEC> [--quant Q4_K_M] [--no-mmproj] [--list] [--force]\n\
+           qw3n dump-logits --model <SPEC|DIR|GGUF> --tokens <CSV> --out <PATH> [OPTIONS]\n\
+           qw3n info --model <SPEC|DIR|GGUF>\n\n\
+         MODEL ALIASES:\n\
+           qwen2.5-0.5b, qwen2.5-3b, qwen2.5-7b, qwen3-0.6b, qwen3-4b, qwen3-8b,\n\
+           qwen3-30b-a3b, qwen3.5-9b, qwen3.5-35b-a3b, qwen4-35b-a3b (or org/repo[:QUANT])\n\n\
          OPTIONS:\n\
            --device auto|cpu|gpu|cuda|metal|vulkan   Compute backend (default: auto)\n\
            --kv-type f16|f32|q8_0                    KV cache precision (default: f16)\n\
@@ -36,7 +41,8 @@ fn usage() {
            --top-p F                                 Top-p nucleus sampling (default: 0.95)\n\
            --threads N                               CPU thread count\n\
            --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run\n\
-           --mmproj PATH                             Sidecar vision projector (.gguf, .safetensors, or dir)\n\
+           --mmproj SPEC|PATH                        Sidecar vision projector (alias, HF spec, .gguf, .safetensors, or dir)\n\
+           --no-mmproj                               Skip auto-attaching companion mmproj for aliases/HF specs\n\
            --mtp K                                   Enable MTP speculative decoding with K draft tokens\n\
            --mtp-model PATH                          Sidecar MTP drafter weights (.gguf, .safetensors, or dir)\n\
            --pixels-bin PATH                         Raw f32 patch pixels (for cross-validation)\n\
@@ -52,8 +58,11 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let cmd = args[1].as_str();
+    if cmd == "pull" {
+        return hub::cmd_pull(&args[2..]);
+    }
 
-    let mut model_path: Option<PathBuf> = None;
+    let mut model_spec: Option<String> = None;
     let mut prompt = String::new();
     let mut tokens_csv = String::new();
     let mut out_path: Option<PathBuf> = None;
@@ -64,7 +73,8 @@ pub fn run() -> Result<()> {
     let mut all_logits = false;
     let mut threads: Option<usize> = None;
     let mut image_path: Option<PathBuf> = None;
-    let mut mmproj_path: Option<PathBuf> = None;
+    let mut mmproj_spec: Option<String> = None;
+    let mut no_mmproj = false;
     let mut mtp_model_path: Option<PathBuf> = None;
     let mut pixels_bin: Option<PathBuf> = None;
     let mut grid_thw: Vec<[usize; 3]> = Vec::new();
@@ -76,9 +86,11 @@ pub fn run() -> Result<()> {
         match args[i].as_str() {
             "--model" | "-m" => {
                 i += 1;
-                model_path = Some(PathBuf::from(
-                    args.get(i).ok_or_else(|| Error::InvalidArg("missing --model".into()))?,
-                ));
+                model_spec = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --model".into()))?
+                        .clone(),
+                );
             }
             "--prompt" | "-p" => {
                 i += 1;
@@ -182,9 +194,14 @@ pub fn run() -> Result<()> {
             }
             "--mmproj" => {
                 i += 1;
-                mmproj_path = Some(PathBuf::from(
-                    args.get(i).ok_or_else(|| Error::InvalidArg("missing --mmproj".into()))?,
-                ));
+                mmproj_spec = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --mmproj".into()))?
+                        .clone(),
+                );
+            }
+            "--no-mmproj" => {
+                no_mmproj = true;
             }
             "--mtp-model" => {
                 i += 1;
@@ -233,7 +250,17 @@ pub fn run() -> Result<()> {
         i += 1;
     }
 
-    let model_path = model_path.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
+    let model_spec = model_spec.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
+    let (model_path, auto_mmproj) = hub::resolve_model_path_and_mmproj(
+        std::path::Path::new(&model_spec),
+        !no_mmproj && mmproj_spec.is_none(),
+    )?;
+    let mmproj_path = if let Some(ms) = &mmproj_spec {
+        Some(hub::resolve_mmproj_path(std::path::Path::new(ms))?)
+    } else {
+        auto_mmproj
+    };
+
     let mut backend = Backend::new(device)?;
     if let Some(t) = threads {
         if let Backend::Cpu { ref mut num_threads } = backend {
