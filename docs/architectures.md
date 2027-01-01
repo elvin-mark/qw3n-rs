@@ -1,0 +1,132 @@
+# Supported Model Architectures
+
+`qw3n-rs` implements the full Qwen lineage from **Qwen2.5** through **Qwen4-35B-A3B**, plus **Qwen Vision (ViT + 3D mRoPE)** and **Multi-Token Prediction (MTP)** speculative decoding, from scratch in zero-dependency Rust.
+
+## Architecture Evolution Overview
+
+```mermaid
+flowchart LR
+    Q25["Qwen2.5\nGQA + QKV Bias\nSwiGLU / MoE"]
+    Q3["Qwen3 / Qwen3-MoE\nPer-Head QK-Norm\nTop-K MoE (norm_topk_prob)"]
+    Q35["Qwen3.5 / 35B-A3B\n3:1 Gated DeltaNet + Gated Full Attn\nPartial RoPE + Zero-Centered RMSNorm\nMoE + Gated Shared Expert"]
+    Q4["Qwen4-35B-A3B\n4-Stream Hyper-Connections\nQSA Sparse Indexer\nSplitMix64 PLE N-Gram Embedding"]
+
+    Q25 --> Q3 --> Q35 --> Q4
+```
+
+| Generation | `model_type` / GGUF `arch` | Attention / Token Mixer | Feed-Forward | Normalization & RoPE |
+|---|---|---|---|---|
+| **Qwen2.5** | `qwen2`, `qwen2_moe` (`qwen2`, `qwen2moe`) | GQA with Q/K/V biases, optional sliding window | Dense SwiGLU or MoE + Shared Expert | Standard RMSNorm, full NeoX RoPE |
+| **Qwen3** | `qwen3`, `qwen3_moe` (`qwen3`, `qwen3moe`) | GQA with per-head **QK-Norm** (no QKV bias) | Dense SwiGLU or Top-K MoE (`norm_topk_prob`) | Standard RMSNorm, full NeoX RoPE (`theta=1e6`) |
+| **Qwen3.5** | `qwen3_5`, `qwen3_5_moe` (`qwen35`, `qwen35moe`, `qwen3next`) | **3:1 Hybrid**: 3× **Gated DeltaNet** (linear/recurrent) + 1× **Gated Full Attention** (per-head sigmoid output gate) | Dense SwiGLU (`9B`) or 256-expert Top-8 MoE + Gated Shared Expert (`35B-A3B`) | Zero-centered RMSNorm (`1 + w`), partial 3D mRoPE (`0.25`, `mrope_section=[11,11,10]`) |
+| **Qwen4** | `qwen4_exp`, `qwen4_moe` (`qwen4`, `qwen4moe`, `qwen4_exp`) | **3:1 Hybrid**: Gated DeltaNet + **QSA Indexed Full Attention** + **4-Stream Hyper-Connections** + **PLE N-Gram Embeddings** | Top-K MoE + Gated Shared Expert | Zero-centered grouped RMSNorm, partial 3D mRoPE |
+
+All 5 architectures are cross-validated against official HuggingFace `transformers` PyTorch checkpoints via `scripts/cross_validate.py` (`cos = 1.000000`, `max_diff <= 1.46e-6`, exact argmax on CPU and GPU).
+
+---
+
+## 1. Qwen2.5 (`qwen2`, `qwen2_moe`)
+
+Standard pre-norm decoder transformer:
+
+1. **Input RMSNorm**: $\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum x_i^2 + \epsilon}} \odot w$.
+2. **Grouped-Query Attention (GQA)** with additive `q_bias`, `k_bias`, `v_bias` (no `o_bias`), NeoX half-split RoPE, and $1/\sqrt{d_h}$ query scaling.
+3. **SwiGLU MLP**: $\text{down}(\text{SiLU}(\text{gate}(x)) \odot \text{up}(x))$, or `qwen2_moe` Top-K MoE with optional gated shared expert.
+4. **Tied or untied `lm_head`**: When `output.weight` / `lm_head.weight` is absent, `embed_tokens` is shared zero-copy via `EmbeddingTable::to_shared_weight_matrix`.
+
+---
+
+## 2. Qwen3 & Qwen3-MoE (`qwen3`, `qwen3_moe`)
+
+Refines Qwen2.5 for stability and sparse scaling:
+
+- **Per-Head QK-Norm**: Applies RMSNorm independently to each Q head (`attn_q_norm`) and K head (`attn_k_norm`) of dimension `head_dim` (e.g. `128`) *before* RoPE. No Q/K/V biases.
+- **Explicit `head_dim`**: `num_attention_heads * head_dim` can exceed `hidden_size` (e.g. Qwen3-0.6B has `hidden_size=1024`, `16 × 128 = 2048`).
+- **Qwen3-MoE (`30B-A3B`)**:
+  - Top-K softmax routing over `num_local_experts` (e.g. 128 experts, top-8 active) with optional `norm_topk_prob` renormalization.
+  - Supports both packed 3D expert tensors (`gate_up_proj`, `down_proj` / `ffn_gate_up_exps.weight`) and per-expert tensors (`experts.{e}.{gate,up,down}_proj.weight` / `ffn_{gate,up}_exps.weight`).
+- **GPU-Resident Fast Path**: Runs entirely inside a single CUDA stream, Metal command buffer, or Vulkan command buffer with zero host round-trips per layer.
+
+---
+
+## 3. Qwen3.5 & Qwen3.5-35B-A3B (`qwen3_5`, `qwen3_5_moe`)
+
+Introduces a **3:1 Hybrid Recurrent + Attention** backbone that keeps KV cache memory constant across 75% of layers:
+
+```mermaid
+flowchart TD
+    IN["Hidden State h"] --> NORM1["Input RMSNorm (1 + w)"]
+    NORM1 --> MIX{"Layer (l+1) % 4 == 0?"}
+    MIX -- "No (3/4 layers)" --> GDN["Gated DeltaNet\nQKV + Z + alpha/beta\nCausal Conv1d + SiLU\nL2-Norm Q/K -> Recurrent State S\nRMSNormGated(out, z) -> out_proj"]
+    MIX -- "Yes (1/4 layers)" --> FATTN["Gated Full Attention\nq_proj -> split (Q, gate)\nQK-Norm -> Partial 3D mRoPE (25%)\nGQA -> * sigmoid(gate) -> o_proj"]
+    GDN --> ADD1["Residual Add"]
+    FATTN --> ADD1
+    ADD1 --> NORM2["Post-Attn RMSNorm (1 + w)"]
+    NORM2 --> FFN["Dense SwiGLU (9B)\nor 256-Expert Top-8 MoE + Gated Shared Expert (35B-A3B)"]
+    FFN --> ADD2["Residual Add"]
+```
+
+### Gated DeltaNet (`LinearAttention`)
+Each linear-attention layer maintains two constant-size per-layer recurrent states in `LayerCache`:
+- **Causal Conv1d State**: `[conv_dim, kernel_size]` (typically `kernel_size = 4`, `conv_dim = 2 * key_dim + value_dim`).
+- **Recurrent State Matrix**: $S \in \mathbb{R}^{H_v \times d_k \times d_v}$.
+
+Per token step $t$:
+1. Project `mixed_qkv = in_proj_qkv(x)`, `z = in_proj_z(x)`, `b = in_proj_b(x)`, `a = in_proj_a(x)`.
+2. Run causal depthwise `Conv1d` + `SiLU` over `mixed_qkv`, then split into $Q, K, V$.
+3. L2-normalize $Q$ and $K$ per head ($\epsilon = 10^{-6}$) and scale $Q$ by $1/\sqrt{d_k}$.
+4. Compute gates: $\beta_t = \sigma(b_t)$ and decay $\gamma_t = \exp(-\exp(A_{\text{log}}) \cdot \text{softplus}(a_t + \text{dt\_bias}))$.
+5. Recurrent Delta Rule update per value head $v_h$:
+   - Decay & read: $S \leftarrow \gamma_t S$, $m = S^T k_t$
+   - Delta write: $S \leftarrow S + \beta_t \, k_t (v_t - m)^T$
+   - Query read: $o_t = S^T q_t$
+6. Apply **RMSNormGated** (1-centered `norm_weight`, NOT `+1` shifted): $\text{RMSNorm}(o_t) \odot \text{SiLU}(z_t)$, followed by `out_proj`.
+
+### Important SafeTensors vs. GGUF Conventions for Qwen3.5
+- **Zero-Centered RMSNorm**: SafeTensors stores zero-centered norm weights (pre-shifted `+1.0` on load); `llama.cpp` GGUFs already bake `+1.0` into the weights during conversion.
+- **Decay Parameter (`ssm_a`)**: SafeTensors stores `A_log`; `llama.cpp` GGUF stores `ssm_a = -exp(A_log)`. `qw3n` recovers `A_log = ln(-ssm_a)` on GGUF load.
+- **V-Head Ordering (`linear_v_heads_tiled`)**: HuggingFace SafeTensors stores DeltaNet V heads grouped by K head (`kh = vh / v_per_k`). `llama.cpp` (`_LinearAttentionVReorderBase`) reorders V-indexed tensors into tiled order (`kh = vh % num_k_heads`). `qw3n` automatically selects grouped mapping for SafeTensors and tiled mapping for GGUF.
+- **Post-Attention Norm Name**: GGUF uses `blk.{i}.post_attention_norm.weight` (falling back from `blk.{i}.ffn_norm.weight`).
+
+### Gated Full Attention
+On every 4th layer:
+- `q_proj` outputs `[seq_len, num_heads, 2 * head_dim]`, split per head into `(Q, gate)`.
+- Applies QK-Norm, **partial 3D mRoPE** (first `rotary_dim = head_dim * 0.25` dims rotated; remaining 75% pass through untouched), GQA attention, then modulates the attention output by $\sigma(\text{gate})$ before `o_proj`.
+
+---
+
+## 4. Qwen4-35B-A3B (`qwen4_exp`, `qwen4_moe`)
+
+Builds on Qwen3.5-35B-A3B with three architectural extensions:
+
+### 4.1 Four-Stream Hyper-Connections (`hc_count = 4`)
+Instead of a single residual stream $h \in \mathbb{R}^{d}$, Qwen4 maintains $C = 4$ parallel residual streams $H \in \mathbb{R}^{C \times d}$:
+- **Stream Mixing (`run_hc_mix`)**: Grouped zero-centered RMSNorm across each stream → low-rank projection (`input_mix_weight_down` → `input_mix_weight_up`) producing a $C \times C$ mixing matrix (normalized by $1/C$) and stream-collapse weights to form the single-stream input to attention or FFN, plus a $2 \cdot \sigma(\text{block\_inject\_weight})$ per-stream injection vector for writing the sub-layer output back into all $C$ streams.
+- **Final Mixer (`final_hc_mixer`)**: Collapses the $C$ streams back to $[seq\_len, d]$ before `lm_head`.
+
+### 4.2 Qwen Sparse Attention (QSA) Indexer
+On full-attention layers (`LayerType::IndexedAttention`), a lightweight indexer selects a sparse key budget before GQA:
+- Projects input through `index_qk_proj` → `q_layernorm` / `k_layernorm` → partial RoPE.
+- Pools keys into compressed blocks (`indexer_compress_ratio`), scores query-vs-block relevance, and keeps the top `indexer_budget` blocks (plus local causal window) as a sparse attention mask.
+
+### 4.3 Per-Layer N-Gram Embedding (PLE)
+Selected layers (`ple_layer_ids`) inject token n-gram context directly into the multi-stream hidden state:
+- Computes EOS-aware right-shifted token n-grams (`ngram_size`, `heads_per_ngram`) hashed with deterministic **SplitMix64** prime-modulus tables (`ngram_vocab_size_base`, `seed`).
+- Looks up embeddings from single or sharded (`ngram_embedding.shard_{i}.weight`) tables, projects `key_proj` / `value_proj`, gates with signed-square-root attention ($\sigma(\text{sign}(g)\sqrt{|g|})$), and applies a **dilated causal depthwise Conv1d + SiLU** before adding to the residual streams.
+
+> **Format note**: Full Qwen4 (Hyper-Connections + QSA + PLE) is implemented and cross-validated for SafeTensors directories. GGUF loading supports Qwen4's DeltaNet + MoE + sub-4-bit quantization backbone and will map Qwen4-specific GGUF HC/QSA/PLE tensor names once finalized upstream in `llama.cpp`.
+
+---
+
+## 5. Multimodal Vision (ViT + 3D mRoPE) & MTP Speculative Decoding
+
+### Vision Encoder (`src/model/vision.rs`)
+- Pure-Rust image decoding (JPEG baseline/progressive, PNG, BMP, PPM) and patchification (`patch_size=16`, `temporal_patch_size=2`, `spatial_merge_size=2`).
+- Bilinearly interpolated 2D learned positional embeddings (`pos_embed`), 2D rotary embeddings, multi-head self-attention, GELU MLP, and `2×2` spatial patch merger projecting into text `hidden_size`.
+- Scatters visual tokens into `<|vision_start|> ... <|vision_end|>` spans and computes 3D `[T, H, W]` mRoPE coordinates matching HuggingFace `get_rope_index`.
+- Supports embedded SafeTensors vision weights and sidecar `--mmproj` (`mmproj-*.gguf`, `.safetensors`, or directory).
+
+### Lossless MTP Speculative Decoding (`src/model/mtp.rs`, `src/model/generate.rs`)
+- Implements Qwen3 / Qwen3.5 / Qwen4 Multi-Token Prediction drafters (`pre_fc_norm_embedding`, `pre_fc_norm_hidden`, `fc`, transformer block(s), final `norm`, shared `lm_head`).
+- Drafts $K$ candidate tokens (`--mtp K`), verifies all $K+1$ positions in a single target-model forward pass, and rolls back KV/recurrent state cleanly on mismatch — **bit-identical** to standard greedy decoding.
+- Supports embedded MTP weights and sidecar `--mtp-model` (`.gguf`, `.safetensors`, or directory).
