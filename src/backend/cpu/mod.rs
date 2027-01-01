@@ -52,9 +52,12 @@ mod tests {
         for (qtype, m, n, k) in [
             (GgmlType::Q4_0, 1, 65, 256),
             (GgmlType::Q4_0, 5, 65, 256),
+            (GgmlType::Q5_0, 1, 65, 896),
             (GgmlType::Q8_0, 1, 65, 256),
             (GgmlType::Q8_0, 5, 65, 256),
             (GgmlType::Q4K, 1, 33, 512),
+            (GgmlType::Q5K, 1, 33, 512),
+            (GgmlType::Q6K, 1, 33, 512),
             (GgmlType::BF16, 1, 35, 130),
             (GgmlType::F16, 1, 35, 130),
         ] {
@@ -78,10 +81,15 @@ mod tests {
                             ((i * 19 + 5) & 0xFF) as u8
                         }
                     }
-                    GgmlType::Q4K => match off {
+                    GgmlType::Q4K | GgmlType::Q5K => match off {
                         0 | 2 => 0x00,
                         1 | 3 => 0x34,
                         _ => ((i * 29 + 11) & 0xFF) as u8,
+                    },
+                    GgmlType::Q6K => match off {
+                        208 => 0x00,
+                        209 => 0x34,
+                        _ => ((i * 23 + 13) & 0xFF) as u8,
                     },
                     _ => match off {
                         0 => 0x00,
@@ -104,7 +112,10 @@ mod tests {
                     );
                 }
             }
-            if matches!(qtype, GgmlType::Q4_0 | GgmlType::Q8_0) {
+            if matches!(
+                qtype,
+                GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q6K
+            ) {
                 // Verify exact bit-level agreement with scalar Q8_0-quantized dot product (< 1e-4)
                 // AND cosine similarity > 0.9999 vs F32-input scalar reference.
                 #[cfg(target_arch = "x86_64")]
@@ -112,33 +123,99 @@ mod tests {
                     && is_x86_feature_detected!("fma")
                     && is_x86_feature_detected!("f16c")
                 {
-                    let qi = quantize_inputs_q8_0(&a, m, k, qtype == GgmlType::Q4_0);
+                    let need_bias = matches!(qtype, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q6K);
+                    let qi = quantize_inputs_q8_0(&a, m, k, need_bias);
                     let nb = k / 32;
                     for r in 0..m {
                         for c in 0..n {
                             let w_row = &raw[c * rb..(c + 1) * rb];
                             let mut ref_q8 = 0.0f32;
-                            for b in 0..nb {
-                                let dx = qi.ds[r * nb + b];
-                                let xq = &qi.qs[r * k + b * 32..r * k + (b + 1) * 32];
-                                if qtype == GgmlType::Q4_0 {
-                                    let blk = &w_row[b * 18..(b + 1) * 18];
-                                    let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                                    let mut isum = 0i32;
-                                    for i in 0..16 {
-                                        let v0 = (blk[2 + i] & 0x0F) as i32 - 8;
-                                        let v1 = (blk[2 + i] >> 4) as i32 - 8;
-                                        isum += v0 * xq[i] as i32 + v1 * xq[i + 16] as i32;
+                            if qtype == GgmlType::Q6K {
+                                let nsb = k / 256;
+                                for sb in 0..nsb {
+                                    let blk = &w_row[sb * 210..(sb + 1) * 210];
+                                    let ql = &blk[0..128];
+                                    let qh = &blk[128..192];
+                                    let sc = &blk[192..208];
+                                    let dw = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                                    for half in 0..2 {
+                                        let ql_h = &ql[half * 64..(half + 1) * 64];
+                                        let qh_h = &qh[half * 32..(half + 1) * 32];
+                                        let sc_h = &sc[half * 8..(half + 1) * 8];
+                                        let base = sb * 256 + half * 128;
+                                        let mut q = [0i32; 128];
+                                        for l in 0..32 {
+                                            q[l] = (((ql_h[l] & 0x0F) | ((qh_h[l] & 0x03) << 4))
+                                                as i32)
+                                                - 32;
+                                            q[l + 32] = (((ql_h[l + 32] & 0x0F)
+                                                | (((qh_h[l] >> 2) & 0x03) << 4))
+                                                as i32)
+                                                - 32;
+                                            q[l + 64] = (((ql_h[l] >> 4)
+                                                | (((qh_h[l] >> 4) & 0x03) << 4))
+                                                as i32)
+                                                - 32;
+                                            q[l + 96] = (((ql_h[l + 32] >> 4)
+                                                | (((qh_h[l] >> 6) & 0x03) << 4))
+                                                as i32)
+                                                - 32;
+                                        }
+                                        for g in 0..4 {
+                                            let b_idx = (base + g * 32) / 32;
+                                            let dx = qi.ds[r * nb + b_idx];
+                                            let xq =
+                                                &qi.qs[r * k + b_idx * 32..r * k + (b_idx + 1) * 32];
+                                            let s0 = (sc_h[g * 2] as i8) as i32;
+                                            let s1 = (sc_h[g * 2 + 1] as i8) as i32;
+                                            let mut sum0 = 0i32;
+                                            let mut sum1 = 0i32;
+                                            for i in 0..16 {
+                                                sum0 += q[g * 32 + i] * xq[i] as i32;
+                                                sum1 += q[g * 32 + 16 + i] * xq[16 + i] as i32;
+                                            }
+                                            ref_q8 += (dw * dx) * (s0 * sum0 + s1 * sum1) as f32;
+                                        }
                                     }
-                                    ref_q8 += (dw * dx) * isum as f32;
-                                } else {
-                                    let blk = &w_row[b * 34..(b + 1) * 34];
-                                    let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                                    let mut isum = 0i32;
-                                    for i in 0..32 {
-                                        isum += (blk[2 + i] as i8) as i32 * xq[i] as i32;
+                                }
+                            } else {
+                                for b in 0..nb {
+                                    let dx = qi.ds[r * nb + b];
+                                    let xq = &qi.qs[r * k + b * 32..r * k + (b + 1) * 32];
+                                    if qtype == GgmlType::Q4_0 {
+                                        let blk = &w_row[b * 18..(b + 1) * 18];
+                                        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                        let mut isum = 0i32;
+                                        for i in 0..16 {
+                                            let v0 = (blk[2 + i] & 0x0F) as i32 - 8;
+                                            let v1 = (blk[2 + i] >> 4) as i32 - 8;
+                                            isum += v0 * xq[i] as i32 + v1 * xq[i + 16] as i32;
+                                        }
+                                        ref_q8 += (dw * dx) * isum as f32;
+                                    } else if qtype == GgmlType::Q5_0 {
+                                        let blk = &w_row[b * 22..(b + 1) * 22];
+                                        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                        let qh = u32::from_le_bytes([
+                                            blk[2], blk[3], blk[4], blk[5],
+                                        ]);
+                                        let mut isum = 0i32;
+                                        for i in 0..16 {
+                                            let h0 = ((qh >> i) & 1) << 4;
+                                            let h1 = ((qh >> (i + 16)) & 1) << 4;
+                                            let v0 = ((blk[6 + i] & 0x0F) as u32 | h0) as i32 - 16;
+                                            let v1 = ((blk[6 + i] >> 4) as u32 | h1) as i32 - 16;
+                                            isum += v0 * xq[i] as i32 + v1 * xq[i + 16] as i32;
+                                        }
+                                        ref_q8 += (dw * dx) * isum as f32;
+                                    } else {
+                                        let blk = &w_row[b * 34..(b + 1) * 34];
+                                        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                        let mut isum = 0i32;
+                                        for i in 0..32 {
+                                            isum += (blk[2 + i] as i8) as i32 * xq[i] as i32;
+                                        }
+                                        ref_q8 += (dw * dx) * isum as f32;
                                     }
-                                    ref_q8 += (dw * dx) * isum as f32;
                                 }
                             }
                             let diff = (got[r * n + c] - ref_q8).abs();
@@ -179,6 +256,28 @@ mod tests {
                             expected
                         );
                     }
+                }
+            }
+            if m == 1 {
+                // Also verify fused argmax_matvec_quantized and mlp_gate_up_geglu_quantized
+                let best_got = argmax_matvec_quantized(&a, &raw, qtype, n, k, 4);
+                let best_exp = got
+                    .iter()
+                    .enumerate()
+                    .max_by(|(i, x), (j, y)| x.total_cmp(y).then_with(|| j.cmp(i)))
+                    .unwrap()
+                    .0 as u32;
+                assert_eq!(best_got, best_exp, "{qtype:?} argmax mismatch");
+
+                let mlp_got = mlp_gate_up_geglu_quantized(&a, &raw, &raw, qtype, n, k, true, 4);
+                for c in 0..n {
+                    let exp = silu(got[c]) * got[c];
+                    let diff = (mlp_got[c] - exp).abs();
+                    assert!(
+                        diff < 1e-4 + 1e-5 * exp.abs(),
+                        "{qtype:?} fused mlp [{c}]: got={} exp={exp} diff={diff}",
+                        mlp_got[c]
+                    );
                 }
             }
         }
