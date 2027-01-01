@@ -632,9 +632,10 @@ impl Backend {
         match self {
             Backend::Cpu { .. } => false,
             Backend::Cuda(_) => true,
-            Backend::Metal(_) | Backend::Vulkan(_) => {
-                !matches!(qtype, GgmlType::Q3K | GgmlType::IQ4NL | GgmlType::IQ4XS)
-            }
+            Backend::Metal(_) | Backend::Vulkan(_) => !matches!(
+                qtype,
+                GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4NL | GgmlType::IQ3S | GgmlType::IQ4XS
+            ),
         }
     }
 

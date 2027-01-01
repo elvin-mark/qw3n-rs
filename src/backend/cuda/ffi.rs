@@ -353,7 +353,7 @@ impl Drop for CudaPinnedStaging {
 
 pub(super) fn validate_cuda_qtype(qtype_id: u32) -> Result<()> {
     match qtype_id {
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 23 | 30 => Ok(()),
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 30 => Ok(()),
         _ => Err(Error::Backend(format!(
             "unsupported GGML quantization type id {qtype_id} for CUDA backend"
         ))),

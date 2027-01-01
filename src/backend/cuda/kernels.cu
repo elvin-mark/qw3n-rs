@@ -77,6 +77,84 @@ __device__ __constant__ signed char KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+__device__ __constant__ unsigned int IQ3S_GRID[512] = {
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
+};
+
+__device__ __forceinline__ int apply_iq3s_signs(unsigned int grid_val, unsigned int s4) {
+    int b0 = (int)(grid_val & 0xFFu);        if (s4 & 1u) b0 = -b0;
+    int b1 = (int)((grid_val >> 8) & 0xFFu); if (s4 & 2u) b1 = -b1;
+    int b2 = (int)((grid_val >> 16) & 0xFFu);if (s4 & 4u) b2 = -b2;
+    int b3 = (int)((grid_val >> 24) & 0xFFu);if (s4 & 8u) b3 = -b3;
+    return (int)(((unsigned int)(unsigned char)(signed char)b0)
+               | (((unsigned int)(unsigned char)(signed char)b1) << 8)
+               | (((unsigned int)(unsigned char)(signed char)b2) << 16)
+               | (((unsigned int)(unsigned char)(signed char)b3) << 24));
+}
+
 __device__ __forceinline__ int pack_iq4nl_4(unsigned int nibs) {
     unsigned int b0 = (unsigned char)KVALUES_IQ4NL[nibs & 0xFu];
     unsigned int b1 = (unsigned char)KVALUES_IQ4NL[(nibs >> 8) & 0xFu];
@@ -387,6 +465,58 @@ __device__ __forceinline__ float dot_quant_warp(
             bsum = fmaf(xhi.z, (float)KVALUES_IQ4NL[(q4 >> 20) & 0xFu], bsum);
             bsum = fmaf(xhi.w, (float)KVALUES_IQ4NL[(q4 >> 28) & 0xFu], bsum);
             sum = fmaf(bsum, dl, sum);
+        }
+    } else if (qtype == 10u) {
+        // Q2_K: 256 weights / 84 bytes (scales[16], qs[64], f16 d[2], f16 dmin[2])
+        unsigned int nb = K / 256u;
+        unsigned int sub = tid >> 4;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 84u;
+            const unsigned char* scales = blk;
+            const unsigned char* qs = blk + 16u;
+            float d = f16_to_f32(read_u16(blk + 80u));
+            float dmin = f16_to_f32(read_u16(blk + 82u));
+            const float* xb = xrow + b * 256u;
+            for (unsigned int half = 0u; half < 2u; ++half) {
+                unsigned char qb = qs[half * 32u + tid];
+                for (unsigned int g = 0u; g < 4u; ++g) {
+                    unsigned char sc = scales[half * 8u + g * 2u + sub];
+                    float dl = d * (float)(sc & 0xFu);
+                    float ml = dmin * (float)(sc >> 4);
+                    int qv = (int)((qb >> (g * 2u)) & 3u);
+                    sum = fmaf(xb[half * 128u + g * 32u + tid], dl * (float)qv - ml, sum);
+                }
+            }
+        }
+    } else if (qtype == 21u) {
+        // IQ3_S: 256 weights / 110 bytes (f16 d[2], qs[64], qh[8], signs[32], scales[4])
+        unsigned int nb = K / 256u;
+        unsigned int ib32 = tid >> 2;
+        unsigned int l = tid & 3u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 110u;
+            float d = f16_to_f32(read_u16(blk));
+            const unsigned char* qs = blk + 2u;
+            const unsigned char* qh = blk + 66u;
+            const unsigned char* signs = blk + 74u;
+            const unsigned char* scales = blk + 106u;
+            unsigned char sc_byte = scales[ib32 >> 1];
+            int sc4 = (ib32 & 1u) ? (int)(sc_byte >> 4) : (int)(sc_byte & 0xFu);
+            float db = d * (float)(1 + 2 * sc4);
+            unsigned int qhb = qh[ib32];
+            unsigned int g1 = IQ3S_GRID[qs[ib32 * 8u + 2u * l] | ((qhb << (8u - 2u * l)) & 256u)];
+            unsigned int g2 = IQ3S_GRID[qs[ib32 * 8u + 2u * l + 1u] | ((qhb << (7u - 2u * l)) & 256u)];
+            unsigned char sb = signs[ib32 * 4u + l];
+            const float* xb = xrow + b * 256u + ib32 * 32u + l * 8u;
+            float bsum = 0.0f;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                float w1 = (float)((g1 >> (j * 8u)) & 0xFFu) * ((sb & (1u << j)) ? -1.0f : 1.0f);
+                float w2 = (float)((g2 >> (j * 8u)) & 0xFFu) * ((sb & (1u << (j + 4u))) ? -1.0f : 1.0f);
+                bsum = fmaf(xb[j], w1, bsum);
+                bsum = fmaf(xb[j + 4u], w2, bsum);
+            }
+            sum = fmaf(bsum, db, sum);
         }
     }
 
@@ -1176,6 +1306,58 @@ __device__ __forceinline__ float dot_q8_1_dp4a_1(
             int s1 = dp4a_s32((int)w1, qx1, 0);
             sum = fmaf(d * dx, (float)(sc0 * s0 + sc1 * s1), sum);
         }
+    } else if (qtype == 10u) {
+        unsigned int nb = K >> 8;
+        unsigned int half = tid >> 4;
+        unsigned int g = (tid >> 2) & 3u;
+        unsigned int l4 = tid & 3u;
+        unsigned int shift = g * 2u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + half * 4u + g;
+            int qx0 = xq[xb].qs[l4];
+            int qx1 = xq[xb].qs[l4 + 4u];
+            float dx = xq[xb].d;
+            int sum_x0 = dp4a_s32(0x01010101, qx0, 0);
+            int sum_x1 = dp4a_s32(0x01010101, qx1, 0);
+            const unsigned char* blk = wrow + (size_t)b * 84u;
+            const unsigned char* scales = blk;
+            const unsigned char* qs = blk + 16u + half * 32u;
+            float d = f16_to_f32(read_u16(blk + 80u));
+            float dmin = f16_to_f32(read_u16(blk + 82u));
+            unsigned char sc0 = scales[half * 8u + g * 2u];
+            unsigned char sc1 = scales[half * 8u + g * 2u + 1u];
+            unsigned int w0 = (read_u32_2b(qs + l4 * 4u) >> shift) & 0x03030303u;
+            unsigned int w1 = (read_u32_2b(qs + 16u + l4 * 4u) >> shift) & 0x03030303u;
+            int p0 = dp4a_u32_s32(w0, qx0, 0);
+            int p1 = dp4a_u32_s32(w1, qx1, 0);
+            sum += dx * (d * (float)((sc0 & 0xFu) * p0 + (sc1 & 0xFu) * p1)
+                       - dmin * (float)((sc0 >> 4) * sum_x0 + (sc1 >> 4) * sum_x1));
+        }
+    } else if (qtype == 21u) {
+        unsigned int nb = K >> 8;
+        unsigned int ib32 = tid >> 2;
+        unsigned int l = tid & 3u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + ib32;
+            int qx0 = xq[xb].qs[2u * l];
+            int qx1 = xq[xb].qs[2u * l + 1u];
+            float dx = xq[xb].d;
+            const unsigned char* blk = wrow + (size_t)b * 110u;
+            float d = f16_to_f32(read_u16(blk));
+            const unsigned char* qs = blk + 2u;
+            const unsigned char* qh = blk + 66u;
+            const unsigned char* signs = blk + 74u;
+            const unsigned char* scales = blk + 106u;
+            unsigned char sc_byte = scales[ib32 >> 1];
+            int sc4 = (ib32 & 1u) ? (int)(sc_byte >> 4) : (int)(sc_byte & 0xFu);
+            unsigned int qhb = qh[ib32];
+            unsigned int g1 = IQ3S_GRID[qs[ib32 * 8u + 2u * l] | ((qhb << (8u - 2u * l)) & 256u)];
+            unsigned int g2 = IQ3S_GRID[qs[ib32 * 8u + 2u * l + 1u] | ((qhb << (7u - 2u * l)) & 256u)];
+            unsigned int sb = signs[ib32 * 4u + l];
+            int sumi = dp4a_s32(apply_iq3s_signs(g1, sb & 0xFu), qx0, 0);
+            sumi = dp4a_s32(apply_iq3s_signs(g2, sb >> 4), qx1, sumi);
+            sum = fmaf(d * (float)(1 + 2 * sc4) * dx, (float)sumi, sum);
+        }
     }
     return warp_sum(sum);
 }
@@ -1422,6 +1604,68 @@ __device__ __forceinline__ void dot_q8_1_dp4a_4(
                 int p0 = dp4a_s32((int)w0, qx0, 0);
                 int p1 = dp4a_s32((int)w1, qx1, 0);
                 vals[r] = d * dx * (float)(sc0 * p0 + sc1 * p1);
+            }
+            s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
+        }
+    } else if (qtype == 10u) {
+        unsigned int nb = K >> 8;
+        unsigned int half = tid >> 4;
+        unsigned int g = (tid >> 2) & 3u;
+        unsigned int l4 = tid & 3u;
+        unsigned int shift = g * 2u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + half * 4u + g;
+            int qx0 = xq[xb].qs[l4];
+            int qx1 = xq[xb].qs[l4 + 4u];
+            float dx = xq[xb].d;
+            int sum_x0 = dp4a_s32(0x01010101, qx0, 0);
+            int sum_x1 = dp4a_s32(0x01010101, qx1, 0);
+            float vals[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned char* blk = ws[r] + (size_t)b * 84u;
+                const unsigned char* scales = blk;
+                const unsigned char* qs = blk + 16u + half * 32u;
+                float d = f16_to_f32(read_u16(blk + 80u));
+                float dmin = f16_to_f32(read_u16(blk + 82u));
+                unsigned char sc0 = scales[half * 8u + g * 2u];
+                unsigned char sc1 = scales[half * 8u + g * 2u + 1u];
+                unsigned int w0 = (read_u32_2b(qs + l4 * 4u) >> shift) & 0x03030303u;
+                unsigned int w1 = (read_u32_2b(qs + 16u + l4 * 4u) >> shift) & 0x03030303u;
+                int p0 = dp4a_u32_s32(w0, qx0, 0);
+                int p1 = dp4a_u32_s32(w1, qx1, 0);
+                vals[r] = dx * (d * (float)((sc0 & 0xFu) * p0 + (sc1 & 0xFu) * p1)
+                              - dmin * (float)((sc0 >> 4) * sum_x0 + (sc1 >> 4) * sum_x1));
+            }
+            s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
+        }
+    } else if (qtype == 21u) {
+        unsigned int nb = K >> 8;
+        unsigned int ib32 = tid >> 2;
+        unsigned int l = tid & 3u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + ib32;
+            int qx0 = xq[xb].qs[2u * l];
+            int qx1 = xq[xb].qs[2u * l + 1u];
+            float dx = xq[xb].d;
+            float vals[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned char* blk = ws[r] + (size_t)b * 110u;
+                float d = f16_to_f32(read_u16(blk));
+                const unsigned char* qs = blk + 2u;
+                const unsigned char* qh = blk + 66u;
+                const unsigned char* signs = blk + 74u;
+                const unsigned char* scales = blk + 106u;
+                unsigned char sc_byte = scales[ib32 >> 1];
+                int sc4 = (ib32 & 1u) ? (int)(sc_byte >> 4) : (int)(sc_byte & 0xFu);
+                unsigned int qhb = qh[ib32];
+                unsigned int g1 = IQ3S_GRID[qs[ib32 * 8u + 2u * l] | ((qhb << (8u - 2u * l)) & 256u)];
+                unsigned int g2 = IQ3S_GRID[qs[ib32 * 8u + 2u * l + 1u] | ((qhb << (7u - 2u * l)) & 256u)];
+                unsigned int sb = signs[ib32 * 4u + l];
+                int sumi = dp4a_s32(apply_iq3s_signs(g1, sb & 0xFu), qx0, 0);
+                sumi = dp4a_s32(apply_iq3s_signs(g2, sb >> 4), qx1, sumi);
+                vals[r] = d * (float)(1 + 2 * sc4) * dx * (float)sumi;
             }
             s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
         }
