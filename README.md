@@ -24,7 +24,10 @@ Built from scratch with zero external Cargo dependencies (`[dependencies]` is em
 ## Quick Start
 
 ```bash
-# Build optimized release binary (compiles Vulkan SPIR-V shaders if glslc/glslangValidator is present)
+# Install with curl (downloads prebuilt release if available, or builds from source via cargo)
+curl -fsSL https://raw.githubusercontent.com/elvin-mark/qw3n-rs/master/install.sh | sh
+
+# Or build locally from a clone (compiles Vulkan SPIR-V shaders if glslc/glslangValidator is present)
 cargo build --release
 
 # Run directly via built-in HuggingFace alias (auto-downloads, caches in ~/.cache/qw3n/models, applies ChatML)
