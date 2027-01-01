@@ -90,8 +90,8 @@ impl<'a> CudaSession<'a> {
             return false;
         }
         match qtype_id {
-            2 | 8 => k.is_multiple_of(32),
-            12..=14 => k.is_multiple_of(256),
+            2 | 8 | 20 => k.is_multiple_of(32),
+            11..=14 | 23 => k.is_multiple_of(256),
             _ => false,
         }
     }

@@ -53,8 +53,10 @@ pub fn matmul_nt_quantized(
         && is_x86_feature_detected!("f16c")
         && k.is_multiple_of(32)
         && (matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0)
-            || (m == 1 && ggml_type == GgmlType::Q5_0)
-            || (m == 1 && ggml_type == GgmlType::Q6K && k.is_multiple_of(256)))
+            || (m == 1 && matches!(ggml_type, GgmlType::Q5_0 | GgmlType::IQ4NL))
+            || (m == 1
+                && matches!(ggml_type, GgmlType::Q3K | GgmlType::Q6K | GgmlType::IQ4XS)
+                && k.is_multiple_of(256)))
     {
         let need_bias = matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q6K);
         Some(quantize_inputs_q8_0(a, m, k, need_bias))
@@ -129,6 +131,24 @@ pub fn matmul_nt_quantized(
                     }
                     GgmlType::Q6K if m == 1 => {
                         matvec_q6_k_q8_0_avx2_f16c(
+                            qi, b_raw, row_bytes, col_start, col_end, ptr.0,
+                        );
+                        return;
+                    }
+                    GgmlType::Q3K if m == 1 => {
+                        matvec_q3_k_q8_0_avx2_f16c(
+                            qi, b_raw, row_bytes, col_start, col_end, ptr.0,
+                        );
+                        return;
+                    }
+                    GgmlType::IQ4NL if m == 1 => {
+                        matvec_iq4_nl_q8_0_avx2_f16c(
+                            qi, b_raw, row_bytes, col_start, col_end, ptr.0,
+                        );
+                        return;
+                    }
+                    GgmlType::IQ4XS if m == 1 => {
+                        matvec_iq4_xs_q8_0_avx2_f16c(
                             qi, b_raw, row_bytes, col_start, col_end, ptr.0,
                         );
                         return;
@@ -214,8 +234,11 @@ pub fn mlp_gate_up_geglu_quantized(
         && is_x86_feature_detected!("fma")
         && is_x86_feature_detected!("f16c")
         && k.is_multiple_of(32)
-        && (matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0)
-            || (ggml_type == GgmlType::Q6K && k.is_multiple_of(256)))
+        && (matches!(
+            ggml_type,
+            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL
+        ) || (matches!(ggml_type, GgmlType::Q3K | GgmlType::Q6K | GgmlType::IQ4XS)
+            && k.is_multiple_of(256)))
     {
         let need_bias = matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q6K);
         Some(quantize_inputs_q8_0(x, 1, k, need_bias))
@@ -326,6 +349,63 @@ pub fn mlp_gate_up_geglu_quantized(
                         );
                         handled = true;
                     }
+                    GgmlType::Q3K => {
+                        matvec_q3_k_q8_0_avx2_f16c(
+                            qi,
+                            g_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            gate_buf.as_mut_ptr(),
+                        );
+                        matvec_q3_k_q8_0_avx2_f16c(
+                            qi,
+                            u_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            up_buf.as_mut_ptr(),
+                        );
+                        handled = true;
+                    }
+                    GgmlType::IQ4NL => {
+                        matvec_iq4_nl_q8_0_avx2_f16c(
+                            qi,
+                            g_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            gate_buf.as_mut_ptr(),
+                        );
+                        matvec_iq4_nl_q8_0_avx2_f16c(
+                            qi,
+                            u_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            up_buf.as_mut_ptr(),
+                        );
+                        handled = true;
+                    }
+                    GgmlType::IQ4XS => {
+                        matvec_iq4_xs_q8_0_avx2_f16c(
+                            qi,
+                            g_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            gate_buf.as_mut_ptr(),
+                        );
+                        matvec_iq4_xs_q8_0_avx2_f16c(
+                            qi,
+                            u_base,
+                            row_bytes,
+                            0,
+                            chunk_len,
+                            up_buf.as_mut_ptr(),
+                        );
+                        handled = true;
+                    }
                     _ => {}
                 }
             }
@@ -409,8 +489,11 @@ pub fn argmax_matvec_quantized(
         && is_x86_feature_detected!("fma")
         && is_x86_feature_detected!("f16c")
         && k.is_multiple_of(32)
-        && (matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0)
-            || (ggml_type == GgmlType::Q6K && k.is_multiple_of(256)))
+        && (matches!(
+            ggml_type,
+            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::IQ4NL
+        ) || (matches!(ggml_type, GgmlType::Q3K | GgmlType::Q6K | GgmlType::IQ4XS)
+            && k.is_multiple_of(256)))
     {
         let need_bias = matches!(ggml_type, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q6K);
         Some(quantize_inputs_q8_0(x, 1, k, need_bias))
@@ -486,6 +569,39 @@ pub fn argmax_matvec_quantized(
                         }
                         GgmlType::Q6K => {
                             matvec_q6_k_q8_0_avx2_f16c(
+                                qi,
+                                w_tile,
+                                row_bytes,
+                                0,
+                                tile_len,
+                                tile_buf.as_mut_ptr(),
+                            );
+                            handled = true;
+                        }
+                        GgmlType::Q3K => {
+                            matvec_q3_k_q8_0_avx2_f16c(
+                                qi,
+                                w_tile,
+                                row_bytes,
+                                0,
+                                tile_len,
+                                tile_buf.as_mut_ptr(),
+                            );
+                            handled = true;
+                        }
+                        GgmlType::IQ4NL => {
+                            matvec_iq4_nl_q8_0_avx2_f16c(
+                                qi,
+                                w_tile,
+                                row_bytes,
+                                0,
+                                tile_len,
+                                tile_buf.as_mut_ptr(),
+                            );
+                            handled = true;
+                        }
+                        GgmlType::IQ4XS => {
+                            matvec_iq4_xs_q8_0_avx2_f16c(
                                 qi,
                                 w_tile,
                                 row_bytes,

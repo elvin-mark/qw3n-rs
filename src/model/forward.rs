@@ -158,6 +158,41 @@ fn l2norm_inplace(v: &mut [f32], eps: f32) {
 }
 
 impl QwenModel {
+    fn can_use_gpu_resident_session(&self) -> bool {
+        if !self.config.supports_gpu_resident_session() || !self.lm_head.has_gpu_buf() {
+            return false;
+        }
+        self.layers.iter().all(|layer| {
+            let attn_ok = match &layer.mixer {
+                TokenMixer::FullAttn(a) => {
+                    a.q_proj.has_gpu_buf()
+                        && a.k_proj.has_gpu_buf()
+                        && a.v_proj.has_gpu_buf()
+                        && a.o_proj.has_gpu_buf()
+                }
+                TokenMixer::LinearAttn(_) => false,
+            };
+            let ffn_ok = match &layer.ffn {
+                FeedForward::Dense(m) => {
+                    m.gate_proj.has_gpu_buf()
+                        && m.up_proj.has_gpu_buf()
+                        && m.down_proj.has_gpu_buf()
+                }
+                FeedForward::Moe(m) => {
+                    m.router.has_gpu_buf()
+                        && m.down_exps.first().is_some_and(|w| w.has_gpu_buf())
+                        && match &m.gate_up {
+                            ExpertGateUp::Packed(v) => {
+                                v.first().is_some_and(|w| w.has_gpu_buf())
+                            }
+                            ExpertGateUp::Separate { .. } => false,
+                        }
+                }
+            };
+            attn_ok && ffn_ok
+        })
+    }
+
     /// Run forward pass for `input_ids` and return logits for the last token (`[vocab]`)
     /// or all tokens (`[seq_len * vocab]`) when `all_logits == true`.
     pub fn forward(
@@ -177,7 +212,7 @@ impl QwenModel {
             )));
         }
 
-        if self.config.supports_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
+        if self.can_use_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
             match &self.backend {
                 Backend::Vulkan(_) => {
                     return self.forward_vulkan(input_ids, cache, all_logits);
@@ -217,7 +252,7 @@ impl QwenModel {
             )));
         }
 
-        if self.config.supports_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
+        if self.can_use_gpu_resident_session() && cache.gpu_kv_len == cache.seq_len {
             if input_ids.len() == 1 {
                 match &self.backend {
                     Backend::Vulkan(_) => return self.forward_vulkan_greedy(input_ids, cache),

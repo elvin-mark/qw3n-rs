@@ -84,6 +84,10 @@ impl WeightMatrix {
         })
     }
 
+    pub fn has_gpu_buf(&self) -> bool {
+        self.gpu_buf.is_some()
+    }
+
     /// If `exps` share a single contiguous CUDA allocation (packed 3D MoE experts, either
     /// F32 or GGML quantized), returns `(buf, qtype_id, row_bytes, expert_stride)`.
     pub(crate) fn cuda_packed_moe_slices(
@@ -308,25 +312,30 @@ impl WeightMatrix {
                 .collect();
             return Self::new(out_features, in_features, data, backend);
         }
-        let gpu_buf = match backend {
-            Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda {
-                buf: Arc::new(cu.create_buffer_bytes(&raw)?),
-                byte_offset: 0,
-            }),
-            Backend::Metal(mt) => {
-                let (buf, byte_offset) = mt.create_buffer_from_shared(&raw)?;
-                Some(GpuWeightBuf::Metal {
-                    buf: Arc::new(buf),
-                    byte_offset,
-                })
+        let gpu_buf = if backend.supports_gpu_qtype(ggml_type) {
+            match backend {
+                Backend::Cuda(cu) => Some(GpuWeightBuf::Cuda {
+                    buf: Arc::new(cu.create_buffer_bytes(&raw)?),
+                    byte_offset: 0,
+                }),
+                Backend::Metal(mt) => {
+                    let (buf, byte_offset) = mt.create_buffer_from_shared(&raw)?;
+                    Some(GpuWeightBuf::Metal {
+                        buf: Arc::new(buf),
+                        byte_offset,
+                    })
+                }
+                Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan {
+                    buf: Arc::new(vk.create_device_buffer_bytes(&raw)?),
+                    byte_offset: 0,
+                }),
+                Backend::Cpu { .. } => None,
             }
-            Backend::Vulkan(vk) => Some(GpuWeightBuf::Vulkan {
-                buf: Arc::new(vk.create_device_buffer_bytes(&raw)?),
-                byte_offset: 0,
-            }),
-            Backend::Cpu { .. } => None,
+        } else {
+            None
         };
-        let host_data = if matches!(backend, Backend::Cuda(_) | Backend::Metal(_)) {
+        let host_data = if gpu_buf.is_some() && matches!(backend, Backend::Cuda(_) | Backend::Metal(_))
+        {
             SharedBytes::empty()
         } else {
             raw
@@ -608,6 +617,25 @@ impl Backend {
 
     pub fn is_gpu(&self) -> bool {
         !matches!(self, Backend::Cpu { .. })
+    }
+
+    /// Query free GPU VRAM in bytes (CUDA only; returns `None` on CPU/Vulkan/Metal).
+    pub fn free_vram_bytes(&self) -> Option<usize> {
+        match self {
+            Backend::Cuda(cu) => cu.free_vram_bytes(),
+            _ => None,
+        }
+    }
+
+    /// Whether this backend has native GPU kernels for `ggml_type` (otherwise weights stay on CPU).
+    pub fn supports_gpu_qtype(&self, qtype: GgmlType) -> bool {
+        match self {
+            Backend::Cpu { .. } => false,
+            Backend::Cuda(_) => true,
+            Backend::Metal(_) | Backend::Vulkan(_) => {
+                !matches!(qtype, GgmlType::Q3K | GgmlType::IQ4NL | GgmlType::IQ4XS)
+            }
+        }
     }
 
     /// Computes `out[m, n] = x[m, k] @ w[n, k]^T (+ bias)`.

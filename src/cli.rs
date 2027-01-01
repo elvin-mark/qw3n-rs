@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::hub;
 use crate::model::cache::KvCacheType;
 use crate::model::generate::{generate, generate_with_mtp, SamplingParams};
-use crate::model::loader::load_model_and_tokenizer;
+use crate::model::loader::{load_model_and_tokenizer_with_options, LoadOptions};
 use crate::tokenizer::Utf8Stream;
 
 fn parse_device(s: &str) -> Result<DevicePreference> {
@@ -45,6 +45,9 @@ fn usage() {
            --repeat-penalty F                        Repetition penalty (default: 1.0)\n\
            --seed N                                  RNG seed for sampling (default: 42)\n\
            --threads N                               CPU thread count\n\
+           --cpu-moe                                 Offload all routed MoE experts to CPU RAM (fits 35B-A3B in <8GB VRAM)\n\
+           --n-cpu-moe N                             Offload the last N MoE layers' routed experts to CPU RAM\n\
+           --no-auto-offload                         Disable automatic CUDA VRAM-budget MoE spill to CPU RAM\n\
            --system TEXT                             System prompt (for run/chat)\n\
            --think                                   Enable Qwen thinking mode (for run/chat)\n\
            --raw                                     Disable automatic ChatML template in run\n\
@@ -92,6 +95,7 @@ pub fn run() -> Result<()> {
     let mut think = false;
     let mut raw_prompt = false;
     let mut no_color = false;
+    let mut load_opts = LoadOptions::default();
     let mut sampling = SamplingParams::default();
 
     let mut i = 2;
@@ -205,6 +209,21 @@ pub fn run() -> Result<()> {
             }
             "--raw" => {
                 raw_prompt = true;
+            }
+            "--cpu-moe" => {
+                load_opts.cpu_moe = true;
+            }
+            "--n-cpu-moe" => {
+                i += 1;
+                load_opts.n_cpu_moe = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidArg("missing --n-cpu-moe".into()))?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --n-cpu-moe".into()))?,
+                );
+            }
+            "--no-auto-offload" => {
+                load_opts.auto_vram_offload = false;
             }
             "--threads" => {
                 i += 1;
@@ -323,7 +342,8 @@ pub fn run() -> Result<()> {
     }
 
     let load_with_sidecars = |backend: Backend| -> Result<(crate::model::QwenModel, crate::tokenizer::Tokenizer)> {
-        let (mut model, tok) = load_model_and_tokenizer(&model_path, backend)?;
+        let (mut model, tok) =
+            load_model_and_tokenizer_with_options(&model_path, backend, load_opts)?;
         if let Some(mp) = &mmproj_path {
             model.load_mmproj(mp)?;
         }

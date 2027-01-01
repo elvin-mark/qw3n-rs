@@ -22,11 +22,19 @@ pub enum GgmlType {
     Q5_0 = 6,
     Q5_1 = 7,
     Q8_0 = 8,
+    Q3K = 11,
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
+    IQ4NL = 20,
+    IQ4XS = 23,
     BF16 = 30,
 }
+
+/// Non-linear 4-bit lookup table shared by `IQ4_NL` and `IQ4_XS` (exact GGML `kvalues_iq4nl`).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 impl GgmlType {
     pub fn from_u32(v: u32) -> Result<Self> {
@@ -38,9 +46,12 @@ impl GgmlType {
             6 => Ok(Self::Q5_0),
             7 => Ok(Self::Q5_1),
             8 => Ok(Self::Q8_0),
+            11 => Ok(Self::Q3K),
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            20 => Ok(Self::IQ4NL),
+            23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
             other => Err(Error::Gguf(format!(
                 "unsupported GGML tensor type id: {other}"
@@ -51,8 +62,8 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
-            Self::Q4K | Self::Q5K | Self::Q6K => 256,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4NL => 32,
+            Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::IQ4XS => 256,
         }
     }
 
@@ -65,9 +76,12 @@ impl GgmlType {
             Self::Q5_0 => 22, // f16 scale (2) + qh (4) + 16 bytes
             Self::Q5_1 => 24, // f16 scale (2) + f16 min (2) + qh (4) + 16 bytes
             Self::Q8_0 => 34, // f16 scale (2) + 32 i8 quants
+            Self::Q3K => 110, // hmask (32) + qs (64) + scales (12) + f16 d (2)
             Self::Q4K => 144, // f16 d (2) + f16 dmin (2) + scales (12) + qs (128)
             Self::Q5K => 176, // f16 d (2) + f16 dmin (2) + scales (12) + qh (32) + qs (128)
             Self::Q6K => 210, // ql (128) + qh (64) + scales (16) + f16 d (2)
+            Self::IQ4NL => 18, // f16 d (2) + qs (16)
+            Self::IQ4XS => 136, // f16 d (2) + scales_h (2) + scales_l (4) + qs (128)
         }
     }
 
@@ -581,9 +595,12 @@ pub fn dequantize_row(src: &[u8], ggml_type: GgmlType, dst: &mut [f32]) {
         GgmlType::Q4_1 => dequantize_row_q4_1(src, dst),
         GgmlType::Q5_0 => dequantize_row_q5_0(src, dst),
         GgmlType::Q5_1 => dequantize_row_q5_1(src, dst),
+        GgmlType::Q3K => dequantize_row_q3_k(src, dst),
         GgmlType::Q4K => dequantize_row_q4_k(src, dst),
         GgmlType::Q5K => dequantize_row_q5_k(src, dst),
         GgmlType::Q6K => dequantize_row_q6_k(src, dst),
+        GgmlType::IQ4NL => dequantize_row_iq4_nl(src, dst),
+        GgmlType::IQ4XS => dequantize_row_iq4_xs(src, dst),
     }
 }
 
@@ -749,6 +766,94 @@ pub fn dequantize_row_q5_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+pub fn dequantize_row_q3_k(src: &[u8], dst: &mut [f32]) {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc_raw = &blk[96..108];
+        let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+
+        let a0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);
+        let a1 = u32::from_le_bytes([sc_raw[4], sc_raw[5], sc_raw[6], sc_raw[7]]);
+        let tmp = u32::from_le_bytes([sc_raw[8], sc_raw[9], sc_raw[10], sc_raw[11]]);
+        let s0 = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+        let s1 = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let s2 = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        let s3 = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        let mut scales = [0i8; 16];
+        for (idx, word) in [s0, s1, s2, s3].into_iter().enumerate() {
+            let bytes = word.to_le_bytes();
+            for j in 0..4 {
+                scales[idx * 4 + j] = (bytes[j] as i32 - 32) as i8;
+            }
+        }
+
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for g in 0..4 {
+                let shift = g * 2;
+                let dl0 = d_all * scales[is] as f32;
+                let dl1 = d_all * scales[is + 1] as f32;
+                let base = half * 128 + g * 32;
+                for l in 0..16 {
+                    let qv = ((q[l] >> shift) & 3) as i32 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    out[base + l] = dl0 * qv as f32;
+                }
+                for l in 16..32 {
+                    let qv = ((q[l] >> shift) & 3) as i32 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    out[base + l] = dl1 * qv as f32;
+                }
+                is += 2;
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+}
+
+pub fn dequantize_row_iq4_nl(src: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 32;
+    for b in 0..nb {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for i in 0..16 {
+            out[i] = d * KVALUES_IQ4NL[(qs[i] & 0x0F) as usize] as f32;
+            out[i + 16] = d * KVALUES_IQ4NL[(qs[i] >> 4) as usize] as f32;
+        }
+    }
+}
+
+pub fn dequantize_row_iq4_xs(src: &[u8], dst: &mut [f32]) {
+    let nb = dst.len() / 256;
+    for b in 0..nb {
+        let blk = &src[b * 136..(b + 1) * 136];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        for ib in 0..8 {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F) as i32)
+                | ((((scales_h >> (2 * ib)) & 0x03) as i32) << 4);
+            let dl = d * (ls - 32) as f32;
+            let q = &qs[ib * 16..(ib + 1) * 16];
+            let o = &mut out[ib * 32..(ib + 1) * 32];
+            for j in 0..16 {
+                o[j] = dl * KVALUES_IQ4NL[(q[j] & 0x0F) as usize] as f32;
+                o[j + 16] = dl * KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
 pub fn dequantize_row_q6_k(src: &[u8], dst: &mut [f32]) {
     let nb = dst.len() / 256;
     for b in 0..nb {
@@ -842,6 +947,26 @@ mod tests {
         assert!(out256.iter().all(|&v| v == 0.0));
         dequantize_row(&[0u8; 210], GgmlType::Q6K, &mut out256);
         assert!(out256.iter().all(|&v| v == 0.0));
+        dequantize_row(&[0u8; 110], GgmlType::Q3K, &mut out256);
+        assert!(out256.iter().all(|&v| v == 0.0));
+        dequantize_row(&[0u8; 136], GgmlType::IQ4XS, &mut out256);
+        assert!(out256.iter().all(|&v| v == 0.0));
+
+        // IQ4_NL: d=1.0 (0x3C00), all bytes 0x80 => lo=0 (-127), hi=8 (+1)
+        let mut iq4nl = [0x80u8; 18];
+        iq4nl[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        dequantize_row(&iq4nl, GgmlType::IQ4NL, &mut out32);
+        assert!((out32[0] - (-127.0)).abs() < 1e-5);
+        assert!((out32[16] - 1.0).abs() < 1e-5);
+
+        // IQ4_XS: d=1.0, scales_h=0x5555 (all hi=1 -> ls=16+17=33 -> dl=+1.0), scales_l=all 0x11, qs=0x80
+        let mut iq4xs = [0x80u8; 136];
+        iq4xs[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        iq4xs[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // hi=2 => 32, lo=1 => 33 => dl = +1.0
+        iq4xs[4..8].copy_from_slice(&[0x11u8; 4]);
+        dequantize_row(&iq4xs, GgmlType::IQ4XS, &mut out256);
+        assert!((out256[0] - (-127.0)).abs() < 1e-5);
+        assert!((out256[16] - 1.0).abs() < 1e-5);
     }
 
     #[test]

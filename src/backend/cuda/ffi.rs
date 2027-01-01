@@ -94,6 +94,8 @@ pub(super) struct CudaFns {
     pub(super) cuMemHostAlloc:
         Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult>,
     pub(super) cuMemFreeHost: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    // Optional VRAM info query for automatic MoE CPU offload budgeting
+    pub(super) cuMemGetInfo_v2: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult>,
 }
 
 pub(super) struct NvrtcFns {
@@ -186,6 +188,7 @@ impl CudaFns {
             cuGraphExecDestroy: try_load_sym(lib, "cuGraphExecDestroy"),
             cuMemHostAlloc: try_load_sym(lib, "cuMemHostAlloc"),
             cuMemFreeHost: try_load_sym(lib, "cuMemFreeHost"),
+            cuMemGetInfo_v2: try_load_sym(lib, "cuMemGetInfo_v2"),
         })
     }
 }
@@ -350,7 +353,7 @@ impl Drop for CudaPinnedStaging {
 
 pub(super) fn validate_cuda_qtype(qtype_id: u32) -> Result<()> {
     match qtype_id {
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => Ok(()),
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 23 | 30 => Ok(()),
         _ => Err(Error::Backend(format!(
             "unsupported GGML quantization type id {qtype_id} for CUDA backend"
         ))),

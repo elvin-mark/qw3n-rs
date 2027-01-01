@@ -15,16 +15,49 @@ use crate::model::{
 };
 use crate::tokenizer::Tokenizer;
 
+/// Options controlling hybrid GPU/CPU weight placement during model loading.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadOptions {
+    /// Keep all routed MoE experts in CPU RAM (zero-copy mmap), keeping attention/DeltaNet/shared/lm_head on GPU.
+    pub cpu_moe: bool,
+    /// Keep the last `N` layers' routed MoE experts in CPU RAM.
+    pub n_cpu_moe: Option<usize>,
+    /// Automatically spill routed MoE expert layers to CPU RAM when free CUDA VRAM drops below headroom.
+    pub auto_vram_offload: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            cpu_moe: false,
+            n_cpu_moe: None,
+            auto_vram_offload: true,
+        }
+    }
+}
+
+/// Reserve at least 1.5 GiB of free CUDA VRAM for non-expert weights, KV cache, and scratch buffers.
+const AUTO_OFFLOAD_VRAM_RESERVE_BYTES: usize = 1536 * 1024 * 1024;
+
 /// Load a Qwen model + tokenizer from either a HuggingFace SafeTensors directory or a GGUF file.
 pub fn load_model_and_tokenizer(
     path: &Path,
     backend: Backend,
 ) -> Result<(QwenModel, Tokenizer)> {
+    load_model_and_tokenizer_with_options(path, backend, LoadOptions::default())
+}
+
+/// Load a Qwen model + tokenizer with explicit hybrid GPU/CPU MoE offload options.
+pub fn load_model_and_tokenizer_with_options(
+    path: &Path,
+    backend: Backend,
+    opts: LoadOptions,
+) -> Result<(QwenModel, Tokenizer)> {
     if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("gguf") {
         let gguf = GgufFile::open(path)?;
         let config = QwenConfig::from_gguf(&gguf)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
-        let model = load_from_gguf(&gguf, config, backend)?;
+        let model = load_from_gguf(&gguf, config, backend, opts)?;
         Ok((model, tokenizer))
     } else if path.is_dir() {
         let config = QwenConfig::from_dir(path)?;
@@ -35,7 +68,7 @@ pub fn load_model_and_tokenizer(
             config.pad_token_id,
         )?;
         let st = SafeTensors::load_dir(path)?;
-        let model = load_from_safetensors(&st, config, backend)?;
+        let model = load_from_safetensors(&st, config, backend, opts)?;
         Ok((model, tokenizer))
     } else {
         Err(Error::Model(format!(
@@ -299,6 +332,7 @@ fn load_st_moe(
     mp: &str,
     cfg: &QwenConfig,
     backend: &Backend,
+    expert_backend: &Backend,
 ) -> Result<MoeMlpLayer> {
     let router = load_st_matrix(st, &format!("{mp}.gate.weight"), backend)?;
     let packed_gu_name = format!("{mp}.experts.gate_up_proj");
@@ -312,14 +346,14 @@ fn load_st_moe(
             gu_shape[1],
             gu_shape[2],
             &gu_data,
-            backend,
+            expert_backend,
         )?;
         let dn = pack_f32_slices_to_weights(
             dn_shape[0],
             dn_shape[1],
             dn_shape[2],
             &dn_data,
-            backend,
+            expert_backend,
         )?;
         (ExpertGateUp::Packed(gu), dn)
     } else {
@@ -338,8 +372,8 @@ fn load_st_moe(
             gu_all.extend_from_slice(&u);
             dn_all.extend_from_slice(&d);
         }
-        let gu = pack_f32_slices_to_weights(ne, 2 * inter, hidden, &gu_all, backend)?;
-        let dn = pack_f32_slices_to_weights(ne, hidden, inter, &dn_all, backend)?;
+        let gu = pack_f32_slices_to_weights(ne, 2 * inter, hidden, &gu_all, expert_backend)?;
+        let dn = pack_f32_slices_to_weights(ne, hidden, inter, &dn_all, expert_backend)?;
         (ExpertGateUp::Packed(gu), dn)
     };
 
@@ -369,9 +403,13 @@ fn load_from_safetensors(
     st: &SafeTensors,
     cfg: QwenConfig,
     backend: Backend,
+    opts: LoadOptions,
 ) -> Result<QwenModel> {
     let p = detect_text_prefix(st);
     let zc = cfg.zero_centered_rmsnorm;
+    let cpu_offload_backend = Backend::Cpu { num_threads: 1 };
+    let mut offloaded_moe_layers = 0usize;
+    let mut total_moe_layers = 0usize;
 
     let emb_name = format!("{p}.embed_tokens.weight");
     let (emb_shape, emb_data) = st.load_f32(&emb_name)?;
@@ -527,7 +565,24 @@ fn load_from_safetensors(
 
         let mp = format!("{lp}.mlp");
         let ffn = if cfg.is_moe_layer(l) {
-            FeedForward::Moe(load_st_moe(st, &mp, &cfg, &backend)?)
+            total_moe_layers += 1;
+            let est_bytes = cfg.num_experts * 3 * cfg.moe_intermediate_size * cfg.hidden_size * 4;
+            let offload = backend.is_gpu()
+                && (opts.cpu_moe
+                    || opts
+                        .n_cpu_moe
+                        .is_some_and(|n| l >= cfg.num_hidden_layers.saturating_sub(n))
+                    || (opts.auto_vram_offload
+                        && backend.free_vram_bytes().is_some_and(|free| {
+                            free < est_bytes.saturating_add(AUTO_OFFLOAD_VRAM_RESERVE_BYTES)
+                        })));
+            let exp_be = if offload {
+                offloaded_moe_layers += 1;
+                &cpu_offload_backend
+            } else {
+                &backend
+            };
+            FeedForward::Moe(load_st_moe(st, &mp, &cfg, &backend, exp_be)?)
         } else {
             FeedForward::Dense(load_st_dense_mlp(st, &mp, &backend)?)
         };
@@ -541,6 +596,11 @@ fn load_from_safetensors(
             mixer,
             ffn,
         });
+    }
+    if offloaded_moe_layers > 0 {
+        eprintln!(
+            "Offloaded {offloaded_moe_layers}/{total_moe_layers} MoE expert layers to CPU RAM"
+        );
     }
 
     let (final_norm, final_hc_mixer) = if cfg.has_hyper_connections() {
@@ -647,7 +707,12 @@ fn load_gguf_3d_slices(gguf: &GgufFile, name: &str, backend: &Backend) -> Result
     )
 }
 
-fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<QwenModel> {
+fn load_from_gguf(
+    gguf: &GgufFile,
+    cfg: QwenConfig,
+    backend: Backend,
+    opts: LoadOptions,
+) -> Result<QwenModel> {
     let (emb_info, emb_shared) = gguf.tensor_shared("token_embd.weight")?;
     let emb_dim = emb_info.dims[0] as usize;
     let emb_vocab = emb_info.dims[1] as usize;
@@ -657,6 +722,9 @@ fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<
         EmbeddingTable::from_quantized(emb_shared, emb_info.ggml_type, emb_vocab, emb_dim)
     };
 
+    let cpu_offload_backend = Backend::Cpu { num_threads: 1 };
+    let mut offloaded_moe_layers = 0usize;
+    let mut total_moe_layers = 0usize;
     let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
         let lp = format!("blk.{l}");
@@ -771,20 +839,47 @@ fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<
         };
 
         let ffn = if cfg.is_moe_layer(l) && gguf.contains(&format!("{lp}.ffn_gate_inp.weight")) {
+            total_moe_layers += 1;
             let router = load_gguf_matrix(gguf, &format!("{lp}.ffn_gate_inp.weight"), &backend)?;
-            let gate_up = if gguf.contains(&format!("{lp}.ffn_gate_up_exps.weight")) {
-                ExpertGateUp::Packed(load_gguf_3d_slices(
-                    gguf,
-                    &format!("{lp}.ffn_gate_up_exps.weight"),
-                    &backend,
-                )?)
+            let gu_name = format!("{lp}.ffn_gate_up_exps.weight");
+            let g_name = format!("{lp}.ffn_gate_exps.weight");
+            let u_name = format!("{lp}.ffn_up_exps.weight");
+            let dn_name = format!("{lp}.ffn_down_exps.weight");
+            let mut moe_bytes = gguf
+                .tensors
+                .get(&dn_name)
+                .map(|t| t.byte_size())
+                .unwrap_or(0);
+            if let Some(t) = gguf.tensors.get(&gu_name) {
+                moe_bytes = moe_bytes.saturating_add(t.byte_size());
             } else {
-                let gate = load_gguf_3d_slices(gguf, &format!("{lp}.ffn_gate_exps.weight"), &backend)?;
-                let up = load_gguf_3d_slices(gguf, &format!("{lp}.ffn_up_exps.weight"), &backend)?;
+                moe_bytes = moe_bytes
+                    .saturating_add(gguf.tensors.get(&g_name).map(|t| t.byte_size()).unwrap_or(0))
+                    .saturating_add(gguf.tensors.get(&u_name).map(|t| t.byte_size()).unwrap_or(0));
+            }
+            let offload = backend.is_gpu()
+                && (opts.cpu_moe
+                    || opts
+                        .n_cpu_moe
+                        .is_some_and(|n| l >= cfg.num_hidden_layers.saturating_sub(n))
+                    || (opts.auto_vram_offload
+                        && backend.free_vram_bytes().is_some_and(|free| {
+                            free < moe_bytes.saturating_add(AUTO_OFFLOAD_VRAM_RESERVE_BYTES)
+                        })));
+            let exp_be = if offload {
+                offloaded_moe_layers += 1;
+                &cpu_offload_backend
+            } else {
+                &backend
+            };
+            let gate_up = if gguf.contains(&gu_name) {
+                ExpertGateUp::Packed(load_gguf_3d_slices(gguf, &gu_name, exp_be)?)
+            } else {
+                let gate = load_gguf_3d_slices(gguf, &g_name, exp_be)?;
+                let up = load_gguf_3d_slices(gguf, &u_name, exp_be)?;
                 ExpertGateUp::Separate { gate, up }
             };
-            let down_exps =
-                load_gguf_3d_slices(gguf, &format!("{lp}.ffn_down_exps.weight"), &backend)?;
+            let down_exps = load_gguf_3d_slices(gguf, &dn_name, exp_be)?;
             let shared_expert = if gguf.contains(&format!("{lp}.ffn_gate_shexp.weight")) {
                 Some(DenseMlpLayer {
                     gate_proj: load_gguf_matrix(
@@ -839,6 +934,11 @@ fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<
             mixer,
             ffn,
         });
+    }
+    if offloaded_moe_layers > 0 {
+        eprintln!(
+            "Offloaded {offloaded_moe_layers}/{total_moe_layers} MoE expert layers to CPU RAM (zero-copy mmap)"
+        );
     }
 
     let final_norm = Some(GpuVec::new(
@@ -923,7 +1023,7 @@ fn load_st_mtp(
         });
         let mp = format!("{lp}.mlp");
         let ffn = if st.contains(&format!("{mp}.gate.weight")) {
-            FeedForward::Moe(load_st_moe(st, &mp, cfg, backend)?)
+            FeedForward::Moe(load_st_moe(st, &mp, cfg, backend, backend)?)
         } else {
             FeedForward::Dense(load_st_dense_mlp(st, &mp, backend)?)
         };

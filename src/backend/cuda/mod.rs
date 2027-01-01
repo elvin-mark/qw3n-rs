@@ -330,6 +330,21 @@ impl CudaBackend {
         &self.device_name
     }
 
+    /// Query currently free GPU VRAM in bytes via `cuMemGetInfo_v2`, if available.
+    pub fn free_vram_bytes(&self) -> Option<usize> {
+        let f = self.fns.cuMemGetInfo_v2?;
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        unsafe {
+            let _ = (self.fns.cuCtxSetCurrent)(self.handle.ctx);
+            if f(&mut free, &mut total) == CUDA_SUCCESS {
+                Some(free)
+            } else {
+                None
+            }
+        }
+    }
+
     pub(crate) fn begin_session(&self) -> Result<CudaSession<'_>> {
         let scratch = self
             .lock

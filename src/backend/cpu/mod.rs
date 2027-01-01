@@ -58,6 +58,9 @@ mod tests {
             (GgmlType::Q4K, 1, 33, 512),
             (GgmlType::Q5K, 1, 33, 512),
             (GgmlType::Q6K, 1, 33, 512),
+            (GgmlType::Q3K, 1, 33, 512),
+            (GgmlType::IQ4NL, 1, 65, 256),
+            (GgmlType::IQ4XS, 1, 33, 512),
             (GgmlType::BF16, 1, 35, 130),
             (GgmlType::F16, 1, 35, 130),
         ] {
@@ -91,6 +94,16 @@ mod tests {
                         209 => 0x34,
                         _ => ((i * 23 + 13) & 0xFF) as u8,
                     },
+                    GgmlType::Q3K => match off {
+                        108 => 0x00,
+                        109 => 0x34,
+                        _ => ((i * 23 + 13) & 0xFF) as u8,
+                    },
+                    GgmlType::IQ4XS => match off {
+                        0 => 0x00,
+                        1 => 0x34,
+                        _ => ((i * 29 + 7) & 0xFF) as u8,
+                    },
                     _ => match off {
                         0 => 0x00,
                         1 => 0x38,
@@ -114,7 +127,13 @@ mod tests {
             }
             if matches!(
                 qtype,
-                GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q6K
+                GgmlType::Q4_0
+                    | GgmlType::Q5_0
+                    | GgmlType::Q8_0
+                    | GgmlType::Q6K
+                    | GgmlType::Q3K
+                    | GgmlType::IQ4NL
+                    | GgmlType::IQ4XS
             ) {
                 // Verify exact bit-level agreement with scalar Q8_0-quantized dot product (< 1e-4)
                 // AND cosine similarity > 0.9999 vs F32-input scalar reference.
@@ -122,6 +141,10 @@ mod tests {
                 if is_x86_feature_detected!("avx2")
                     && is_x86_feature_detected!("fma")
                     && is_x86_feature_detected!("f16c")
+                    && matches!(
+                        qtype,
+                        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q6K
+                    )
                 {
                     let need_bias = matches!(qtype, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q6K);
                     let qi = quantize_inputs_q8_0(&a, m, k, need_bias);

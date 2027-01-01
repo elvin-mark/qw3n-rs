@@ -73,6 +73,18 @@ __device__ __forceinline__ unsigned int read_u32(const unsigned char* p) {
          | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
 }
 
+__device__ __constant__ signed char KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ int pack_iq4nl_4(unsigned int nibs) {
+    unsigned int b0 = (unsigned char)KVALUES_IQ4NL[nibs & 0xFu];
+    unsigned int b1 = (unsigned char)KVALUES_IQ4NL[(nibs >> 8) & 0xFu];
+    unsigned int b2 = (unsigned char)KVALUES_IQ4NL[(nibs >> 16) & 0xFu];
+    unsigned int b3 = (unsigned char)KVALUES_IQ4NL[(nibs >> 24) & 0xFu];
+    return (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
 __device__ __forceinline__ void get_scale_min_k4(int j, const unsigned char* q, unsigned char* sc, unsigned char* mn) {
     if (j < 4) {
         *sc = q[j] & 63;
@@ -292,6 +304,89 @@ __device__ __forceinline__ float dot_quant_warp(
                 sum = fmaf(xb[n + tid + 96u], d * sc[is + 6] * q4, sum);
                 ql += 64; qh += 32; sc += 8;
             }
+        }
+    } else if (qtype == 11u) {
+        // Q3_K: 256 weights / 110 bytes (hmask[32], qs[64], scales[12], f16 d[2])
+        unsigned int nb = K / 256u;
+        const unsigned int kmask1 = 0x03030303u;
+        const unsigned int kmask2 = 0x0F0F0F0Fu;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 110u;
+            const unsigned char* hmask = blk;
+            const unsigned char* qs = blk + 32u;
+            const unsigned char* sc_raw = blk + 96u;
+            float d = f16_to_f32(read_u16(blk + 108u));
+            unsigned int a0 = read_u32(sc_raw);
+            unsigned int a1 = read_u32(sc_raw + 4u);
+            unsigned int tmp = read_u32(sc_raw + 8u);
+            unsigned int sw[4];
+            sw[0] = (a0 & kmask2) | ((tmp & kmask1) << 4);
+            sw[1] = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            sw[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            sw[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            const unsigned char* sc_bytes = (const unsigned char*)sw;
+            const float* xb = xrow + b * 256u;
+            unsigned char hm = hmask[tid];
+            unsigned int sub = tid >> 4; // 0 or 1
+            for (unsigned int half = 0u; half < 2u; ++half) {
+                unsigned char qb = qs[half * 32u + tid];
+                for (unsigned int g = 0u; g < 4u; ++g) {
+                    unsigned char m = (unsigned char)(1u << (half * 4u + g));
+                    int qv = (int)((qb >> (g * 2u)) & 3u) - ((hm & m) ? 0 : 4);
+                    int sc = (int)sc_bytes[half * 8u + g * 2u + sub] - 32;
+                    sum = fmaf(xb[half * 128u + g * 32u + tid], d * (float)(sc * qv), sum);
+                }
+            }
+        }
+    } else if (qtype == 20u) {
+        // IQ4_NL: 32 weights / 18 bytes (f16 d[2], qs[16])
+        unsigned int nb = K / 32u;
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            const unsigned char* blk = wrow + (size_t)b * 18u;
+            float d = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int q4 = read_u32_2b(blk + 2u + lane4);
+            const float* xb = xrow + b * 32u;
+            float4 xlo = *(const float4*)(xb + lane4);
+            float4 xhi = *(const float4*)(xb + 16u + lane4);
+            float bsum = 0.0f;
+            bsum = fmaf(xlo.x, (float)KVALUES_IQ4NL[(q4      ) & 0xFu], bsum);
+            bsum = fmaf(xlo.y, (float)KVALUES_IQ4NL[(q4 >>  8) & 0xFu], bsum);
+            bsum = fmaf(xlo.z, (float)KVALUES_IQ4NL[(q4 >> 16) & 0xFu], bsum);
+            bsum = fmaf(xlo.w, (float)KVALUES_IQ4NL[(q4 >> 24) & 0xFu], bsum);
+            bsum = fmaf(xhi.x, (float)KVALUES_IQ4NL[(q4 >>  4) & 0xFu], bsum);
+            bsum = fmaf(xhi.y, (float)KVALUES_IQ4NL[(q4 >> 12) & 0xFu], bsum);
+            bsum = fmaf(xhi.z, (float)KVALUES_IQ4NL[(q4 >> 20) & 0xFu], bsum);
+            bsum = fmaf(xhi.w, (float)KVALUES_IQ4NL[(q4 >> 28) & 0xFu], bsum);
+            sum = fmaf(bsum, d, sum);
+        }
+    } else if (qtype == 23u) {
+        // IQ4_XS: 256 weights / 136 bytes (f16 d[2], u16 scales_h, u8 scales_l[4], qs[128])
+        unsigned int nb = K / 256u;
+        unsigned int ib = tid >> 2;
+        unsigned int lane4 = (tid & 3u) * 4u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            const unsigned char* blk = wrow + (size_t)b * 136u;
+            float d = f16_to_f32(read_u16(blk));
+            unsigned short sh = read_u16(blk + 2u);
+            unsigned char sl = blk[4u + (ib >> 1)];
+            int ls = (int)((sl >> (4u * (ib & 1u))) & 0xFu) | (((int)((sh >> (2u * ib)) & 3u)) << 4);
+            float dl = d * (float)(ls - 32);
+            unsigned int q4 = read_u32_2b(blk + 8u + ib * 16u + lane4);
+            const float* xb = xrow + b * 256u + ib * 32u;
+            float4 xlo = *(const float4*)(xb + lane4);
+            float4 xhi = *(const float4*)(xb + 16u + lane4);
+            float bsum = 0.0f;
+            bsum = fmaf(xlo.x, (float)KVALUES_IQ4NL[(q4      ) & 0xFu], bsum);
+            bsum = fmaf(xlo.y, (float)KVALUES_IQ4NL[(q4 >>  8) & 0xFu], bsum);
+            bsum = fmaf(xlo.z, (float)KVALUES_IQ4NL[(q4 >> 16) & 0xFu], bsum);
+            bsum = fmaf(xlo.w, (float)KVALUES_IQ4NL[(q4 >> 24) & 0xFu], bsum);
+            bsum = fmaf(xhi.x, (float)KVALUES_IQ4NL[(q4 >>  4) & 0xFu], bsum);
+            bsum = fmaf(xhi.y, (float)KVALUES_IQ4NL[(q4 >> 12) & 0xFu], bsum);
+            bsum = fmaf(xhi.z, (float)KVALUES_IQ4NL[(q4 >> 20) & 0xFu], bsum);
+            bsum = fmaf(xhi.w, (float)KVALUES_IQ4NL[(q4 >> 28) & 0xFu], bsum);
+            sum = fmaf(bsum, dl, sum);
         }
     }
 
@@ -1003,6 +1098,84 @@ __device__ __forceinline__ float dot_q8_1_dp4a_1(
             sum += d * ((float)sc[sc_off_a] * dxa * (float)sa
                       + (float)sc[sc_off_b] * dxb * (float)sb);
         }
+    } else if (qtype == 20u) {
+        unsigned int nb = K >> 5;
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = tid & 3u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            int qx_lo = xq[b].qs[lane4];
+            int qx_hi = xq[b].qs[lane4 + 4u];
+            float dx = xq[b].d;
+            const unsigned char* blk = wrow + (size_t)b * 18u;
+            float dw = f16_to_f32(*(const unsigned short*)blk);
+            unsigned int v = read_u32_2b(blk + 2u + lane4 * 4u);
+            int sumi = dp4a_s32(pack_iq4nl_4(v), qx_lo, 0);
+            sumi = dp4a_s32(pack_iq4nl_4(v >> 4), qx_hi, sumi);
+            sum = fmaf(dw * dx, (float)sumi, sum);
+        }
+    } else if (qtype == 23u) {
+        unsigned int nb = K >> 8;
+        unsigned int ib = tid >> 2;
+        unsigned int lane4 = tid & 3u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + ib;
+            int qx_lo = xq[xb].qs[lane4];
+            int qx_hi = xq[xb].qs[lane4 + 4u];
+            float dx = xq[xb].d;
+            const unsigned char* blk = wrow + (size_t)b * 136u;
+            float d = f16_to_f32(read_u16(blk));
+            unsigned short sh = read_u16(blk + 2u);
+            unsigned char sl = blk[4u + (ib >> 1)];
+            int ls = (int)((sl >> (4u * (ib & 1u))) & 0xFu) | (((int)((sh >> (2u * ib)) & 3u)) << 4);
+            unsigned int v = read_u32_2b(blk + 8u + ib * 16u + lane4 * 4u);
+            int sumi = dp4a_s32(pack_iq4nl_4(v), qx_lo, 0);
+            sumi = dp4a_s32(pack_iq4nl_4(v >> 4), qx_hi, sumi);
+            sum = fmaf(d * (float)(ls - 32) * dx, (float)sumi, sum);
+        }
+    } else if (qtype == 11u) {
+        unsigned int nb = K >> 8;
+        const unsigned int kmask1 = 0x03030303u;
+        const unsigned int kmask2 = 0x0F0F0F0Fu;
+        unsigned int half = tid >> 4;
+        unsigned int g = (tid >> 2) & 3u;
+        unsigned int l4 = tid & 3u; // 0..3 -> 8 elements (two 4-byte groups: l4*4 and 16+l4*4)
+        unsigned int shift = g * 2u;
+        unsigned int mbit = 1u << (half * 4u + g);
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + half * 4u + g;
+            int qx0 = xq[xb].qs[l4];
+            int qx1 = xq[xb].qs[l4 + 4u];
+            float dx = xq[xb].d;
+            const unsigned char* blk = wrow + (size_t)b * 110u;
+            const unsigned char* hmask = blk;
+            const unsigned char* qs = blk + 32u + half * 32u;
+            const unsigned char* sc_raw = blk + 96u;
+            float d = f16_to_f32(read_u16(blk + 108u));
+            unsigned int a0 = read_u32(sc_raw);
+            unsigned int a1 = read_u32(sc_raw + 4u);
+            unsigned int tmp = read_u32(sc_raw + 8u);
+            unsigned int sw[4];
+            sw[0] = (a0 & kmask2) | ((tmp & kmask1) << 4);
+            sw[1] = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            sw[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            sw[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            const unsigned char* sc_bytes = (const unsigned char*)sw;
+            int sc0 = (int)sc_bytes[half * 8u + g * 2u] - 32;
+            int sc1 = (int)sc_bytes[half * 8u + g * 2u + 1u] - 32;
+            unsigned int w0 = 0u, w1 = 0u;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                unsigned int idx0 = l4 * 4u + j;
+                unsigned int idx1 = 16u + idx0;
+                int qv0 = (int)((qs[idx0] >> shift) & 3u) - ((hmask[idx0] & mbit) ? 0 : 4);
+                int qv1 = (int)((qs[idx1] >> shift) & 3u) - ((hmask[idx1] & mbit) ? 0 : 4);
+                w0 |= ((unsigned int)(unsigned char)(signed char)qv0) << (j * 8u);
+                w1 |= ((unsigned int)(unsigned char)(signed char)qv1) << (j * 8u);
+            }
+            int s0 = dp4a_s32((int)w0, qx0, 0);
+            int s1 = dp4a_s32((int)w1, qx1, 0);
+            sum = fmaf(d * dx, (float)(sc0 * s0 + sc1 * s1), sum);
+        }
     }
     return warp_sum(sum);
 }
@@ -1156,6 +1329,99 @@ __device__ __forceinline__ void dot_q8_1_dp4a_4(
                 int sb = dp4a_u32_s32(vb, qxb, 0) - sum_qxb;
                 vals[r] = d * ((float)sc[sc_off_a] * dxa * (float)sa
                              + (float)sc[sc_off_b] * dxb * (float)sb);
+            }
+            s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
+        }
+    } else if (qtype == 20u) {
+        unsigned int nb = K >> 5;
+        unsigned int grp = tid >> 2;
+        unsigned int lane4 = tid & 3u;
+        for (unsigned int b = grp; b < nb; b += 8u) {
+            int qx_lo = xq[b].qs[lane4];
+            int qx_hi = xq[b].qs[lane4 + 4u];
+            float dx = xq[b].d;
+            float vals[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned char* blk = ws[r] + (size_t)b * 18u;
+                float dw = f16_to_f32(*(const unsigned short*)blk);
+                unsigned int v = read_u32_2b(blk + 2u + lane4 * 4u);
+                int sumi = dp4a_s32(pack_iq4nl_4(v), qx_lo, 0);
+                sumi = dp4a_s32(pack_iq4nl_4(v >> 4), qx_hi, sumi);
+                vals[r] = dw * dx * (float)sumi;
+            }
+            s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
+        }
+    } else if (qtype == 23u) {
+        unsigned int nb = K >> 8;
+        unsigned int ib = tid >> 2;
+        unsigned int lane4 = tid & 3u;
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + ib;
+            int qx_lo = xq[xb].qs[lane4];
+            int qx_hi = xq[xb].qs[lane4 + 4u];
+            float dx = xq[xb].d;
+            float vals[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned char* blk = ws[r] + (size_t)b * 136u;
+                float d = f16_to_f32(read_u16(blk));
+                unsigned short sh = read_u16(blk + 2u);
+                unsigned char sl = blk[4u + (ib >> 1)];
+                int ls = (int)((sl >> (4u * (ib & 1u))) & 0xFu) | (((int)((sh >> (2u * ib)) & 3u)) << 4);
+                unsigned int v = read_u32_2b(blk + 8u + ib * 16u + lane4 * 4u);
+                int sumi = dp4a_s32(pack_iq4nl_4(v), qx_lo, 0);
+                sumi = dp4a_s32(pack_iq4nl_4(v >> 4), qx_hi, sumi);
+                vals[r] = d * (float)(ls - 32) * dx * (float)sumi;
+            }
+            s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
+        }
+    } else if (qtype == 11u) {
+        unsigned int nb = K >> 8;
+        const unsigned int kmask1 = 0x03030303u;
+        const unsigned int kmask2 = 0x0F0F0F0Fu;
+        unsigned int half = tid >> 4;
+        unsigned int g = (tid >> 2) & 3u;
+        unsigned int l4 = tid & 3u;
+        unsigned int shift = g * 2u;
+        unsigned int mbit = 1u << (half * 4u + g);
+        for (unsigned int b = 0u; b < nb; ++b) {
+            unsigned int xb = b * 8u + half * 4u + g;
+            int qx0 = xq[xb].qs[l4];
+            int qx1 = xq[xb].qs[l4 + 4u];
+            float dx = xq[xb].d;
+            float vals[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned char* blk = ws[r] + (size_t)b * 110u;
+                const unsigned char* hmask = blk;
+                const unsigned char* qs = blk + 32u + half * 32u;
+                const unsigned char* sc_raw = blk + 96u;
+                float d = f16_to_f32(read_u16(blk + 108u));
+                unsigned int a0 = read_u32(sc_raw);
+                unsigned int a1 = read_u32(sc_raw + 4u);
+                unsigned int tmp = read_u32(sc_raw + 8u);
+                unsigned int sw[4];
+                sw[0] = (a0 & kmask2) | ((tmp & kmask1) << 4);
+                sw[1] = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                sw[2] = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                sw[3] = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                const unsigned char* sc_bytes = (const unsigned char*)sw;
+                int sc0 = (int)sc_bytes[half * 8u + g * 2u] - 32;
+                int sc1 = (int)sc_bytes[half * 8u + g * 2u + 1u] - 32;
+                unsigned int w0 = 0u, w1 = 0u;
+                #pragma unroll
+                for (unsigned int j = 0u; j < 4u; ++j) {
+                    unsigned int idx0 = l4 * 4u + j;
+                    unsigned int idx1 = 16u + idx0;
+                    int qv0 = (int)((qs[idx0] >> shift) & 3u) - ((hmask[idx0] & mbit) ? 0 : 4);
+                    int qv1 = (int)((qs[idx1] >> shift) & 3u) - ((hmask[idx1] & mbit) ? 0 : 4);
+                    w0 |= ((unsigned int)(unsigned char)(signed char)qv0) << (j * 8u);
+                    w1 |= ((unsigned int)(unsigned char)(signed char)qv1) << (j * 8u);
+                }
+                int p0 = dp4a_s32((int)w0, qx0, 0);
+                int p1 = dp4a_s32((int)w1, qx1, 0);
+                vals[r] = d * dx * (float)(sc0 * p0 + sc1 * p1);
             }
             s0 += vals[0]; s1 += vals[1]; s2 += vals[2]; s3 += vals[3];
         }

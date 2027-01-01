@@ -1976,3 +1976,197 @@ pub(super) unsafe fn matvec_q6_k_q8_0_avx2_f16c(
         *out_ptr.add(col) = hsum256_ps(acc);
     }
 }
+
+/// Fast AVX2+FMA+F16C integer `IQ4_NL x Q8_0` GEMV using `vpshufb` LUT decode + `vpmaddubsw`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn matvec_iq4_nl_q8_0_avx2_f16c(
+    qi: &QuantizedInputQ8,
+    b_raw: &[u8],
+    row_bytes: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let nb = qi.nb;
+    let x_qs = qi.qs.as_ptr();
+    let x_ds = qi.ds.as_ptr();
+    let mask0f = _mm256_set1_epi8(0x0F);
+    let ones16 = _mm256_set1_epi16(1);
+    let lut128 = _mm_loadu_si128(crate::formats::gguf::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let b_base = b_raw.as_ptr();
+
+    for col in col_start..col_end {
+        let mut p = b_base.add(col * row_bytes);
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..nb {
+            let d = f16_bits_to_f32_hw(u16::from_le_bytes([*p, *p.add(1)]));
+            let q128 = _mm_loadu_si128(p.add(2) as *const __m128i);
+            let q_lo = _mm_and_si128(q128, _mm256_castsi256_si128(mask0f));
+            let q_hi = _mm_and_si128(_mm_srli_epi16(q128, 4), _mm256_castsi256_si128(mask0f));
+            let nibs = _mm256_set_m128i(q_hi, q_lo);
+            let vw = _mm256_shuffle_epi8(lut, nibs);
+            let vx = _mm256_loadu_si256(x_qs.add(b * 32) as *const __m256i);
+            let aw = _mm256_abs_epi8(vw);
+            let sx = _mm256_sign_epi8(vx, vw);
+            let prod16 = _mm256_maddubs_epi16(aw, sx);
+            let prod32 = _mm256_madd_epi16(prod16, ones16);
+            let scale = _mm256_set1_ps(d * *x_ds.add(b));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), scale, acc);
+            p = p.add(18);
+        }
+        *out_ptr.add(col) = hsum256_ps(acc);
+    }
+}
+
+/// Fast AVX2+FMA+F16C integer `IQ4_XS x Q8_0` GEMV using `vpshufb` LUT decode + `vpmaddubsw`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn matvec_iq4_xs_q8_0_avx2_f16c(
+    qi: &QuantizedInputQ8,
+    b_raw: &[u8],
+    row_bytes: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let nsb = qi.nb / 8;
+    let x_qs = qi.qs.as_ptr();
+    let x_ds = qi.ds.as_ptr();
+    let mask0f_128 = _mm_set1_epi8(0x0F);
+    let ones16 = _mm256_set1_epi16(1);
+    let lut128 = _mm_loadu_si128(crate::formats::gguf::KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let b_base = b_raw.as_ptr();
+
+    for col in col_start..col_end {
+        let mut p = b_base.add(col * row_bytes);
+        let mut acc = _mm256_setzero_ps();
+        for sb in 0..nsb {
+            let d = f16_bits_to_f32_hw(u16::from_le_bytes([*p, *p.add(1)]));
+            let scales_h = u16::from_le_bytes([*p.add(2), *p.add(3)]);
+            let scales_l = p.add(4);
+            let qs_base = p.add(8);
+            for ib in 0..8usize {
+                let ls = (((*scales_l.add(ib >> 1) >> (4 * (ib & 1))) & 0x0F) as i32)
+                    | ((((scales_h >> (2 * ib)) & 0x03) as i32) << 4);
+                let dl = d * (ls - 32) as f32;
+                let q128 = _mm_loadu_si128(qs_base.add(ib * 16) as *const __m128i);
+                let q_lo = _mm_and_si128(q128, mask0f_128);
+                let q_hi = _mm_and_si128(_mm_srli_epi16(q128, 4), mask0f_128);
+                let nibs = _mm256_set_m128i(q_hi, q_lo);
+                let vw = _mm256_shuffle_epi8(lut, nibs);
+                let xb = sb * 8 + ib;
+                let vx = _mm256_loadu_si256(x_qs.add(xb * 32) as *const __m256i);
+                let aw = _mm256_abs_epi8(vw);
+                let sx = _mm256_sign_epi8(vx, vw);
+                let prod16 = _mm256_maddubs_epi16(aw, sx);
+                let prod32 = _mm256_madd_epi16(prod16, ones16);
+                let scale = _mm256_set1_ps(dl * *x_ds.add(xb));
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), scale, acc);
+            }
+            p = p.add(136);
+        }
+        *out_ptr.add(col) = hsum256_ps(acc);
+    }
+}
+
+/// Fast AVX2+FMA+F16C integer `Q3_K x Q8_0` GEMV using `vpmaddubsw`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn matvec_q3_k_q8_0_avx2_f16c(
+    qi: &QuantizedInputQ8,
+    b_raw: &[u8],
+    row_bytes: usize,
+    col_start: usize,
+    col_end: usize,
+    out_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let nsb = qi.nb / 8;
+    let x_qs = qi.qs.as_ptr();
+    let x_ds = qi.ds.as_ptr();
+    let mask03 = _mm256_set1_epi8(0x03);
+    let four = _mm256_set1_epi8(4);
+    let ones16 = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let b_base = b_raw.as_ptr();
+
+    for col in col_start..col_end {
+        let mut p = b_base.add(col * row_bytes);
+        let mut acc = _mm256_setzero_ps();
+        for sb in 0..nsb {
+            let hmask_v = _mm256_loadu_si256(p as *const __m256i);
+            let qs_base = p.add(32);
+            let sc_raw = p.add(96);
+            let d_all = f16_bits_to_f32_hw(u16::from_le_bytes([*p.add(108), *p.add(109)]));
+
+            let a0 = u32::from_le_bytes([*sc_raw, *sc_raw.add(1), *sc_raw.add(2), *sc_raw.add(3)]);
+            let a1 = u32::from_le_bytes([
+                *sc_raw.add(4),
+                *sc_raw.add(5),
+                *sc_raw.add(6),
+                *sc_raw.add(7),
+            ]);
+            let tmp = u32::from_le_bytes([
+                *sc_raw.add(8),
+                *sc_raw.add(9),
+                *sc_raw.add(10),
+                *sc_raw.add(11),
+            ]);
+            let sw = [
+                (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+                (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+                ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+                ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+            ];
+            let mut scales = [0i8; 16];
+            for (idx, word) in sw.into_iter().enumerate() {
+                let bytes = word.to_le_bytes();
+                for j in 0..4 {
+                    scales[idx * 4 + j] = (bytes[j] as i32 - 32) as i8;
+                }
+            }
+
+            let mut m = 1i8;
+            let mut is = 0usize;
+            for half in 0..2usize {
+                let qv_raw = _mm256_loadu_si256(qs_base.add(half * 32) as *const __m256i);
+                for g in 0..4usize {
+                    let q2 = match g {
+                        0 => _mm256_and_si256(qv_raw, mask03),
+                        1 => _mm256_and_si256(_mm256_srli_epi16(qv_raw, 2), mask03),
+                        2 => _mm256_and_si256(_mm256_srli_epi16(qv_raw, 4), mask03),
+                        _ => _mm256_and_si256(_mm256_srli_epi16(qv_raw, 6), mask03),
+                    };
+                    let m_vec = _mm256_set1_epi8(m);
+                    // Where (hmask & m) == 0, subtract 4 from q2
+                    let h_zero = _mm256_cmpeq_epi8(_mm256_and_si256(hmask_v, m_vec), zero);
+                    let vw = _mm256_sub_epi8(q2, _mm256_and_si256(h_zero, four));
+
+                    let xb = sb * 8 + half * 4 + g;
+                    let vx = _mm256_loadu_si256(x_qs.add(xb * 32) as *const __m256i);
+                    let aw = _mm256_abs_epi8(vw);
+                    let sx = _mm256_sign_epi8(vx, vw);
+                    let prod16 = _mm256_maddubs_epi16(aw, sx);
+                    let prod32 = _mm256_madd_epi16(prod16, ones16);
+                    let dx = d_all * *x_ds.add(xb);
+                    let s0 = dx * scales[is] as f32;
+                    let s1 = dx * scales[is + 1] as f32;
+                    let vsc = _mm256_set_ps(s1, s1, s1, s1, s0, s0, s0, s0);
+                    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), vsc, acc);
+
+                    is += 2;
+                    m = ((m as u8).wrapping_shl(1)) as i8;
+                }
+            }
+            p = p.add(110);
+        }
+        *out_ptr.add(col) = hsum256_ps(acc);
+    }
+}
