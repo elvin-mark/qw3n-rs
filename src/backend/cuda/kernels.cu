@@ -1876,11 +1876,11 @@ __global__ void gqa_attn_f32(
     const float* q_vec = Q + ((size_t)qi * num_heads + h) * head_dim;
     float q_reg[16];
     float o_reg[16];
+    for (unsigned int i = 0u; i < 16u; ++i) o_reg[i] = 0.0f;
     unsigned int n_elems = (head_dim + 31u) / 32u;
     for (unsigned int i = 0u; i < n_elems; ++i) {
         unsigned int d = tid + i * 32u;
         q_reg[i] = (d < head_dim) ? q_vec[d] : 0.0f;
-        o_reg[i] = 0.0f;
     }
 
     float m_max = -1e30f;
@@ -2895,22 +2895,26 @@ __global__ void rmsnorm_rope_kv_q8_0(
     const float* xrow = X + ((size_t)t * num_heads + h) * head_dim;
     unsigned int dst_t = write_at_pos ? ((kv_ring_cap > 0u) ? (pos % kv_ring_cap) : pos) : t;
 
-    float ss = 0.0f;
-    for (unsigned int i = tid; i < head_dim; i += 32u) {
-        float v = xrow[i];
-        ss = fmaf(v, v, ss);
+    float inv = 1.0f;
+    if (with_scale != 2u) {
+        float ss = 0.0f;
+        for (unsigned int i = tid; i < head_dim; i += 32u) {
+            float v = xrow[i];
+            ss = fmaf(v, v, ss);
+        }
+        ss = warp_sum(ss);
+        ss = __shfl_sync(0xFFFFFFFFu, ss, 0);
+        inv = rsqrtf(ss / (float)head_dim + eps);
     }
-    ss = warp_sum(ss);
-    ss = __shfl_sync(0xFFFFFFFFu, ss, 0);
-    float inv = rsqrtf(ss / (float)head_dim + eps);
 
+    unsigned int do_scale = (with_scale == 1u);
     __shared__ float sm_q8[512];
     if (inv_freq != nullptr) {
         unsigned int half = head_dim >> 1;
         for (unsigned int i = tid; i < half; i += 32u) {
             float v1 = xrow[i] * inv;
             float v2 = xrow[half + i] * inv;
-            if (with_scale) {
+            if (do_scale) {
                 v1 *= W[i];
                 v2 *= W[half + i];
             }
@@ -2923,7 +2927,7 @@ __global__ void rmsnorm_rope_kv_q8_0(
     } else {
         for (unsigned int i = tid; i < head_dim; i += 32u) {
             float v = xrow[i] * inv;
-            if (with_scale) v *= W[i];
+            if (do_scale) v *= W[i];
             sm_q8[i] = v;
         }
     }

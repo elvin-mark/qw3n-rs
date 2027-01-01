@@ -664,70 +664,111 @@ fn load_from_gguf(gguf: &GgufFile, cfg: QwenConfig, backend: Backend) -> Result<
             load_gguf_f32(gguf, &format!("{lp}.attn_norm.weight"))?,
             &backend,
         )?);
+        let post_norm_name = if gguf.contains(&format!("{lp}.ffn_norm.weight")) {
+            format!("{lp}.ffn_norm.weight")
+        } else {
+            format!("{lp}.post_attention_norm.weight")
+        };
         let post_attention_layernorm = Some(GpuVec::new(
-            load_gguf_f32(gguf, &format!("{lp}.ffn_norm.weight"))?,
+            load_gguf_f32(gguf, &post_norm_name)?,
             &backend,
         )?);
 
-        let q_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_q.weight"), &backend)?;
-        let k_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_k.weight"), &backend)?;
-        let v_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_v.weight"), &backend)?;
-        let o_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_output.weight"), &backend)?;
+        let mixer = match cfg.layer_types[l] {
+            LayerType::LinearAttention => {
+                let in_proj_qkv =
+                    load_gguf_matrix(gguf, &format!("{lp}.attn_qkv.weight"), &backend)?;
+                let in_proj_z =
+                    load_gguf_matrix(gguf, &format!("{lp}.attn_gate.weight"), &backend)?;
+                let in_proj_b =
+                    load_gguf_matrix(gguf, &format!("{lp}.ssm_beta.weight"), &backend)?;
+                let in_proj_a =
+                    load_gguf_matrix(gguf, &format!("{lp}.ssm_alpha.weight"), &backend)?;
+                let conv1d_weight = load_gguf_f32(gguf, &format!("{lp}.ssm_conv1d.weight"))?;
+                let dt_bias = load_gguf_f32(gguf, &format!("{lp}.ssm_dt.bias"))?;
+                // llama.cpp convert_hf_to_gguf.py stores `ssm_a = -exp(A_log)`; recover `A_log`.
+                let a_log = load_gguf_f32(gguf, &format!("{lp}.ssm_a"))?
+                    .into_iter()
+                    .map(|v| (-v).max(1e-30).ln())
+                    .collect();
+                let norm_weight = load_gguf_f32(gguf, &format!("{lp}.ssm_norm.weight"))?;
+                let out_proj =
+                    load_gguf_matrix(gguf, &format!("{lp}.ssm_out.weight"), &backend)?;
+                TokenMixer::LinearAttn(LinearAttnLayer {
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_b,
+                    in_proj_a,
+                    conv1d_weight,
+                    dt_bias,
+                    a_log,
+                    norm_weight,
+                    out_proj,
+                })
+            }
+            LayerType::FullAttention | LayerType::IndexedAttention => {
+                let q_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_q.weight"), &backend)?;
+                let k_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_k.weight"), &backend)?;
+                let v_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_v.weight"), &backend)?;
+                let o_proj =
+                    load_gguf_matrix(gguf, &format!("{lp}.attn_output.weight"), &backend)?;
 
-        let q_bias = if gguf.contains(&format!("{lp}.attn_q.bias")) {
-            Some(GpuVec::new(
-                load_gguf_f32(gguf, &format!("{lp}.attn_q.bias"))?,
-                &backend,
-            )?)
-        } else {
-            None
-        };
-        let k_bias = if gguf.contains(&format!("{lp}.attn_k.bias")) {
-            Some(GpuVec::new(
-                load_gguf_f32(gguf, &format!("{lp}.attn_k.bias"))?,
-                &backend,
-            )?)
-        } else {
-            None
-        };
-        let v_bias = if gguf.contains(&format!("{lp}.attn_v.bias")) {
-            Some(GpuVec::new(
-                load_gguf_f32(gguf, &format!("{lp}.attn_v.bias"))?,
-                &backend,
-            )?)
-        } else {
-            None
-        };
+                let q_bias = if gguf.contains(&format!("{lp}.attn_q.bias")) {
+                    Some(GpuVec::new(
+                        load_gguf_f32(gguf, &format!("{lp}.attn_q.bias"))?,
+                        &backend,
+                    )?)
+                } else {
+                    None
+                };
+                let k_bias = if gguf.contains(&format!("{lp}.attn_k.bias")) {
+                    Some(GpuVec::new(
+                        load_gguf_f32(gguf, &format!("{lp}.attn_k.bias"))?,
+                        &backend,
+                    )?)
+                } else {
+                    None
+                };
+                let v_bias = if gguf.contains(&format!("{lp}.attn_v.bias")) {
+                    Some(GpuVec::new(
+                        load_gguf_f32(gguf, &format!("{lp}.attn_v.bias"))?,
+                        &backend,
+                    )?)
+                } else {
+                    None
+                };
 
-        let q_norm = if gguf.contains(&format!("{lp}.attn_q_norm.weight")) {
-            Some(GpuVec::new(
-                load_gguf_f32(gguf, &format!("{lp}.attn_q_norm.weight"))?,
-                &backend,
-            )?)
-        } else {
-            None
-        };
-        let k_norm = if gguf.contains(&format!("{lp}.attn_k_norm.weight")) {
-            Some(GpuVec::new(
-                load_gguf_f32(gguf, &format!("{lp}.attn_k_norm.weight"))?,
-                &backend,
-            )?)
-        } else {
-            None
-        };
+                let q_norm = if gguf.contains(&format!("{lp}.attn_q_norm.weight")) {
+                    Some(GpuVec::new(
+                        load_gguf_f32(gguf, &format!("{lp}.attn_q_norm.weight"))?,
+                        &backend,
+                    )?)
+                } else {
+                    None
+                };
+                let k_norm = if gguf.contains(&format!("{lp}.attn_k_norm.weight")) {
+                    Some(GpuVec::new(
+                        load_gguf_f32(gguf, &format!("{lp}.attn_k_norm.weight"))?,
+                        &backend,
+                    )?)
+                } else {
+                    None
+                };
 
-        let mixer = TokenMixer::FullAttn(FullAttnLayer {
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_bias,
-            k_bias,
-            v_bias,
-            q_norm,
-            k_norm,
-            indexer: None,
-        });
+                TokenMixer::FullAttn(FullAttnLayer {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    q_norm,
+                    k_norm,
+                    indexer: None,
+                })
+            }
+        };
 
         let ffn = if cfg.is_moe_layer(l) && gguf.contains(&format!("{lp}.ffn_gate_inp.weight")) {
             let router = load_gguf_matrix(gguf, &format!("{lp}.ffn_gate_inp.weight"), &backend)?;
@@ -923,8 +964,13 @@ fn load_gguf_mtp(
             load_gguf_f32(gguf, &format!("{lp}.attn_norm.weight"))?,
             backend,
         )?);
+        let post_norm_name = if gguf.contains(&format!("{lp}.ffn_norm.weight")) {
+            format!("{lp}.ffn_norm.weight")
+        } else {
+            format!("{lp}.post_attention_norm.weight")
+        };
         let post_attention_layernorm = Some(GpuVec::new(
-            load_gguf_f32(gguf, &format!("{lp}.ffn_norm.weight"))?,
+            load_gguf_f32(gguf, &post_norm_name)?,
             backend,
         )?);
         let q_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_q.weight"), backend)?;

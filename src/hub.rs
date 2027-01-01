@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::{Error, Result};
+use crate::formats::gguf::parse_split_gguf_name;
 use crate::formats::json::JsonValue;
 
 /// Built-in short model alias mapping to a curated HuggingFace GGUF repo.
@@ -426,7 +427,26 @@ fn repo_cache_subdir(repo: &str) -> Result<PathBuf> {
     Ok(cache_dir()?.join(repo.replace('/', "__")))
 }
 
+/// Expand a selected main `.gguf` file into all of its split shards if it is part of a
+/// multi-shard GGUF set (`*-00001-of-0000N.gguf`). Single-file GGUFs return a 1-element vec.
+pub fn expand_split_gguf_files(main_file: &str, all_files: &[String]) -> Vec<String> {
+    let Some((prefix, _idx, total)) = parse_split_gguf_name(main_file) else {
+        return vec![main_file.to_string()];
+    };
+    let mut shards = Vec::with_capacity(total);
+    for s in 1..=total {
+        let expected = format!("{prefix}-{s:05}-of-{total:05}.gguf");
+        if let Some(found) = all_files.iter().find(|f| f.eq_ignore_ascii_case(&expected)) {
+            shards.push(found.clone());
+        } else {
+            shards.push(expected);
+        }
+    }
+    shards
+}
+
 /// Find a locally cached main `.gguf` matching an HF spec without hitting the network.
+/// For split GGUF models, requires all shards `1..=N` to be present locally.
 fn find_cached_gguf(repo: &str, filter: Option<&str>) -> Option<PathBuf> {
     let dir = repo_cache_subdir(repo).ok()?;
     let entries = fs::read_dir(&dir).ok()?;
@@ -446,6 +466,15 @@ fn find_cached_gguf(repo: &str, filter: Option<&str>) -> Option<PathBuf> {
     }
     files.sort();
     let chosen = select_main_gguf(&files, filter)?;
+    if let Some((prefix, _idx, total)) = parse_split_gguf_name(chosen) {
+        for s in 1..=total {
+            let shard_name = format!("{prefix}-{s:05}-of-{total:05}.gguf");
+            if !dir.join(&shard_name).is_file() {
+                return None;
+            }
+        }
+        return Some(dir.join(format!("{prefix}-00001-of-{total:05}.gguf")));
+    }
     Some(dir.join(chosen))
 }
 
@@ -501,9 +530,17 @@ pub fn pull_model_spec(
             })?;
 
             let dir = repo_cache_subdir(repo)?;
-            let main_url = format!("https://huggingface.co/{repo}/resolve/main/{main_file}");
-            let main_dest = dir.join(Path::new(main_file).file_name().unwrap_or_default());
-            curl_download_file(&main_url, &main_dest, true, force)?;
+            let shard_files = expand_split_gguf_files(main_file, &files);
+            let mut main_dest = None;
+            for (idx, shard_file) in shard_files.iter().enumerate() {
+                let shard_url = format!("https://huggingface.co/{repo}/resolve/main/{shard_file}");
+                let dest = dir.join(Path::new(shard_file).file_name().unwrap_or_default());
+                curl_download_file(&shard_url, &dest, true, force)?;
+                if idx == 0 {
+                    main_dest = Some(dest);
+                }
+            }
+            let main_dest = main_dest.unwrap();
 
             let mut mmproj_dest = None;
             if include_mmproj {
@@ -877,6 +914,24 @@ mod tests {
         assert_eq!(
             select_main_gguf(&files, Some("Q8_0")),
             Some("gemma-4-26B-A4B-it-Q8_0.gguf")
+        );
+    }
+
+    #[test]
+    fn expand_split_gguf_selects_all_shards() {
+        let files = vec![
+            "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf".to_string(),
+            "qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf".to_string(),
+            "qwen2.5-7b-instruct-q8_0-00001-of-00003.gguf".to_string(),
+        ];
+        let main = select_main_gguf(&files, Some("Q4_K_M")).unwrap();
+        assert_eq!(main, "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf");
+        assert_eq!(
+            expand_split_gguf_files(main, &files),
+            vec![
+                "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf".to_string(),
+                "qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf".to_string(),
+            ]
         );
     }
 }

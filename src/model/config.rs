@@ -646,6 +646,28 @@ impl QwenConfig {
             .and_then(|v| v.as_usize())
             .unwrap_or(eos_token_id as usize) as u32;
 
+        let layer_types: Vec<LayerType> = (0..num_hidden_layers)
+            .map(|i| {
+                if gguf.contains(&format!("blk.{i}.ssm_out.weight"))
+                    || gguf.contains(&format!("blk.{i}.ssm_conv1d.weight"))
+                {
+                    LayerType::LinearAttention
+                } else {
+                    LayerType::FullAttention
+                }
+            })
+            .collect();
+        let linear_conv_kernel_dim = meta_usize("ssm.conv_kernel", 4);
+        let linear_key_head_dim = meta_usize("ssm.state_size", 128);
+        let linear_num_key_heads = meta_usize("ssm.group_count", 16);
+        let linear_num_value_heads = meta_usize("ssm.time_step_rank", 32);
+        let ssm_inner_size = meta_usize("ssm.inner_size", linear_num_value_heads * linear_key_head_dim);
+        let linear_value_head_dim = if linear_num_value_heads > 0 {
+            ssm_inner_size / linear_num_value_heads
+        } else {
+            linear_key_head_dim
+        };
+
         Ok(Self {
             arch,
             vocab_size,
@@ -671,12 +693,12 @@ impl QwenConfig {
             has_attn_output_gate,
             zero_centered_rmsnorm,
             sliding_window: None,
-            layer_types: vec![LayerType::FullAttention; num_hidden_layers],
-            linear_conv_kernel_dim: meta_usize("ssm.conv_kernel", 4),
-            linear_key_head_dim: meta_usize("ssm.state_size", 128),
-            linear_value_head_dim: meta_usize("ssm.state_size", 128),
-            linear_num_key_heads: meta_usize("ssm.group_count", 16),
-            linear_num_value_heads: meta_usize("ssm.time_step_rank", 32),
+            layer_types,
+            linear_conv_kernel_dim,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_num_key_heads,
+            linear_num_value_heads,
             output_gate_is_sigmoid: false,
             num_experts,
             num_experts_per_tok,
