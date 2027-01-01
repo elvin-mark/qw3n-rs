@@ -676,8 +676,11 @@ fn load_gguf_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
 
 fn load_gguf_matrix(gguf: &GgufFile, name: &str, backend: &Backend) -> Result<WeightMatrix> {
     let (info, shared) = gguf.tensor_shared(name)?;
-    let in_f = info.dims[0] as usize;
-    let out_f = info.dims[1] as usize;
+    let in_f = *info
+        .dims
+        .first()
+        .ok_or_else(|| Error::Gguf(format!("empty dims for GGUF matrix '{name}'")))?;
+    let out_f = info.dims.get(1).copied().unwrap_or(1);
     if info.ggml_type == GgmlType::F32 {
         let data = load_gguf_f32(gguf, name)?;
         WeightMatrix::new(out_f, in_f, data, backend)
