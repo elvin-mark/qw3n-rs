@@ -1,0 +1,34 @@
+{
+  "name": "qw3n-rs (Rust + Vulkan/CUDA)",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspaces/qw3n",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/qw3n,type=bind,consistency=cached",
+  "mounts": [
+    "source=qw3n-cargo-cache,target=/usr/local/cargo/registry,type=volume",
+    "source=qw3n-model-cache,target=/workspaces/qw3n/.cache/qw3n,type=volume"
+  ],
+  "containerEnv": {
+    "QW3N_CACHE_DIR": "/workspaces/qw3n/.cache/qw3n",
+    "RUST_BACKTRACE": "1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "vadimcn.vscode-lldb",
+        "tamasfe.even-better-toml",
+        "ms-azuretools.vscode-docker",
+        "ms-kubernetes-tools.vscode-kubernetes-tools"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "editor.formatOnSave": true
+      }
+    }
+  },
+  "postCreateCommand": "rustc --version && cargo --version && glslangValidator --version || true",
+  "remoteUser": "root"
+}

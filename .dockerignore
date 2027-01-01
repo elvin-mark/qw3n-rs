@@ -1,0 +1,7 @@
+target/
+.git/
+.gitignore
+scripts/__pycache__/
+*.gguf
+*.safetensors
+*.bin

@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qw3n-cpu
+  labels:
+    app.kubernetes.io/name: qw3n
+    app.kubernetes.io/component: inference-cpu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: qw3n
+      app.kubernetes.io/component: inference-cpu
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qw3n
+        app.kubernetes.io/component: inference-cpu
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: qw3n
+          image: ghcr.io/elvin-mark/qw3n-rs:cpu
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              qw3n info --model "${QW3N_MODEL}" --no-mmproj --device cpu || true
+              exec sleep infinity
+          env:
+            - name: QW3N_CACHE_DIR
+              value: /cache/qw3n
+            - name: QW3N_MODEL
+              value: "qwen3-0.6b"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "4Gi"
+            limits:
+              cpu: "8"
+              memory: "16Gi"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /cache/qw3n
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: qw3n-model-cache

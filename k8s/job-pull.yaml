@@ -1,0 +1,53 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qw3n-pull-model
+  labels:
+    app.kubernetes.io/name: qw3n
+    app.kubernetes.io/component: model-pull
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qw3n
+        app.kubernetes.io/component: model-pull
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: pull
+          image: ghcr.io/elvin-mark/qw3n-rs:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "pull"
+            - "$(QW3N_MODEL)"
+            - "--no-mmproj"
+          env:
+            - name: QW3N_CACHE_DIR
+              value: /cache/qw3n
+            - name: QW3N_MODEL
+              value: "qwen3.5-9b"
+            # Optional: mount HF_TOKEN from a Kubernetes Secret for private/gated repos
+            # - name: HF_TOKEN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: hf-credentials
+            #       key: token
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /cache/qw3n
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: qw3n-model-cache
