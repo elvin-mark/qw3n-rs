@@ -465,8 +465,8 @@ impl Tokenizer {
         }
     }
 
-    /// Decode a sequence of token IDs back into UTF-8 text.
-    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+    /// Decode a sequence of token IDs into raw bytes (preserving split multi-byte UTF-8 sequences).
+    pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
             if skip_special && self.special_ids.contains_key(&id) {
@@ -505,6 +505,66 @@ impl Tokenizer {
                 bytes.extend_from_slice(tok.as_bytes());
             }
         }
+        bytes
+    }
+
+    /// Decode a sequence of token IDs back into UTF-8 text.
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        let bytes = self.decode_bytes(ids, skip_special);
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Incremental UTF-8 byte buffer so multi-byte characters / emojis split across BPE tokens
+/// render cleanly without emitting U+FFFD replacement characters.
+#[derive(Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn push_token(&mut self, tok: &Tokenizer, id: u32, skip_special: bool) -> String {
+        let chunk = tok.decode_bytes(&[id], skip_special);
+        self.pending.extend_from_slice(&chunk);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(&String::from_utf8_lossy(&self.pending[..valid]));
+                        self.pending.drain(..valid);
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..err_len);
+                    } else {
+                        // Incomplete trailing UTF-8 sequence — wait for next token.
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
     }
 }

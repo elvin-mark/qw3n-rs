@@ -10,7 +10,45 @@ use crate::model::cache::KvCacheType;
 use crate::model::generate::{generate, generate_with_mtp, SamplingParams};
 use crate::model::vision::preprocess_image_for_qwen;
 use crate::model::QwenModel;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Tokenizer, Utf8Stream};
+
+/// Returns true if the tokenizer defines Qwen ChatML delimiters (`<|im_start|>` and `<|im_end|>`).
+pub fn supports_chatml(tok: &Tokenizer) -> bool {
+    tok.token_id("<|im_start|>").is_some() && tok.token_id("<|im_end|>").is_some()
+}
+
+/// Returns true if the tokenizer defines Qwen3/3.5/4 thinking tags (`<think>` and `</think>`).
+pub fn supports_think(tok: &Tokenizer) -> bool {
+    tok.token_id("<think>").is_some() && tok.token_id("</think>").is_some()
+}
+
+/// Format a single-turn Qwen ChatML prompt matching `llama.cpp` / official Qwen Jinja templates.
+/// On Qwen3/3.5/4 models (`supports_think`), appends `<think>\n` when `think == true` or
+/// `<think>\n\n</think>\n\n` when `think == false` so the model responds directly.
+pub fn format_chatml_prompt(
+    tok: &Tokenizer,
+    prompt: &str,
+    system: Option<&str>,
+    think: bool,
+) -> String {
+    let mut s = String::new();
+    if let Some(sys) = system.map(str::trim).filter(|v| !v.is_empty()) {
+        s.push_str("<|im_start|>system\n");
+        s.push_str(sys);
+        s.push_str("<|im_end|>\n");
+    }
+    s.push_str("<|im_start|>user\n");
+    s.push_str(prompt);
+    s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    if supports_think(tok) {
+        if think {
+            s.push_str("<think>\n");
+        } else {
+            s.push_str("<think>\n\n</think>\n\n");
+        }
+    }
+    s
+}
 
 pub struct ChatOptions {
     pub system_prompt: Option<String>,
@@ -192,21 +230,30 @@ pub fn run_chat(model: &QwenModel, tok: &Tokenizer, opts: ChatOptions) -> Result
         let mut suffix_text = String::new();
         suffix_text.push_str(trimmed);
         suffix_text.push_str("<|im_end|>\n<|im_start|>assistant\n");
-        if think_mode {
-            suffix_text.push_str("<think>\n");
+        let has_think = supports_think(tok);
+        if has_think {
+            if think_mode {
+                suffix_text.push_str("<think>\n");
+            } else {
+                suffix_text.push_str("<think>\n\n</think>\n\n");
+            }
         }
         delta_ids.extend_from_slice(&tok.encode(&suffix_text, false));
 
         print!("{green}qw3n>{reset} ");
-        if think_mode {
-            print!("{dim}<think>\n");
+        if think_mode && has_think {
+            println!("{dim}<think>");
         }
         let _ = io::stdout().flush();
 
-        let mut in_think = think_mode;
+        let mut in_think = think_mode && has_think;
         let mut render_buf = String::new();
+        let mut utf8 = Utf8Stream::new();
         let mut on_tok = |id: u32| {
-            let piece = tok.decode(&[id], false);
+            let piece = utf8.push_token(tok, id, false);
+            if piece.is_empty() {
+                return;
+            }
             render_buf.push_str(&piece);
             if !in_think && render_buf.ends_with("<think>") {
                 in_think = true;

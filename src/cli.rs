@@ -7,6 +7,7 @@ use crate::hub;
 use crate::model::cache::KvCacheType;
 use crate::model::generate::{generate, generate_with_mtp, SamplingParams};
 use crate::model::loader::load_model_and_tokenizer;
+use crate::tokenizer::Utf8Stream;
 
 fn parse_device(s: &str) -> Result<DevicePreference> {
     match s.to_ascii_lowercase().as_str() {
@@ -40,9 +41,13 @@ fn usage() {
            --temp F                                  Sampling temperature (default: 0.0 greedy)\n\
            --top-k N                                 Top-k sampling (default: 40)\n\
            --top-p F                                 Top-p nucleus sampling (default: 0.95)\n\
+           --min-p F                                 Min-p sampling threshold (default: 0.0)\n\
+           --repeat-penalty F                        Repetition penalty (default: 1.0)\n\
+           --seed N                                  RNG seed for sampling (default: 42)\n\
            --threads N                               CPU thread count\n\
-           --system TEXT                             Initial system prompt (for chat)\n\
-           --think                                   Enable Qwen thinking mode (for chat)\n\
+           --system TEXT                             System prompt (for run/chat)\n\
+           --think                                   Enable Qwen thinking mode (for run/chat)\n\
+           --raw                                     Disable automatic ChatML template in run\n\
            --no-color                                Disable ANSI colors (for chat)\n\
            --image PATH                              Image file (PNG/JPEG/BMP/PPM) for multimodal run/chat\n\
            --mmproj SPEC|PATH                        Sidecar vision projector (alias, HF spec, .gguf, .safetensors, or dir)\n\
@@ -85,6 +90,7 @@ pub fn run() -> Result<()> {
     let mut mtp_k: usize = 0;
     let mut system_prompt: Option<String> = None;
     let mut think = false;
+    let mut raw_prompt = false;
     let mut no_color = false;
     let mut sampling = SamplingParams::default();
 
@@ -172,6 +178,33 @@ pub fn run() -> Result<()> {
                     .ok_or_else(|| Error::InvalidArg("missing --top-p".into()))?
                     .parse()
                     .map_err(|_| Error::InvalidArg("invalid --top-p".into()))?;
+            }
+            "--min-p" => {
+                i += 1;
+                sampling.min_p = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArg("missing --min-p".into()))?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --min-p".into()))?;
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                sampling.repeat_penalty = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArg("missing --repeat-penalty".into()))?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --repeat-penalty".into()))?;
+            }
+            "--seed" => {
+                i += 1;
+                sampling.seed = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArg("missing --seed".into()))?
+                    .parse()
+                    .map_err(|_| Error::InvalidArg("invalid --seed".into()))?;
+            }
+            "--raw" => {
+                raw_prompt = true;
             }
             "--threads" => {
                 i += 1;
@@ -378,7 +411,19 @@ pub fn run() -> Result<()> {
                 model.config.arch.name(),
                 model.backend.name()
             );
-            let mut prompt_ids = tok.encode(&prompt, false);
+            let use_chatml =
+                !raw_prompt && !prompt.contains("<|im_start|>") && crate::chat::supports_chatml(&tok);
+            let formatted_prompt = if use_chatml {
+                crate::chat::format_chatml_prompt(
+                    &tok,
+                    &prompt,
+                    system_prompt.as_deref(),
+                    think,
+                )
+            } else {
+                prompt.clone()
+            };
+            let mut prompt_ids = tok.encode(&formatted_prompt, false);
             let mut cache = model.new_cache(kv_type, ctx_size);
             if let Some(img_p) = &image_path {
                 let vis = model.vision.as_ref().ok_or_else(|| {
@@ -395,10 +440,33 @@ pub fn run() -> Result<()> {
                 let merge = vis.config.spatial_merge_size;
                 let n_img_toks = (thw[0] * thw[1] * thw[2]) / (merge * merge);
                 let mut mm_ids = Vec::with_capacity(n_img_toks + prompt_ids.len() + 2);
-                mm_ids.push(model.config.vision_start_token_id);
-                mm_ids.resize(1 + n_img_toks, model.config.image_token_id);
-                mm_ids.push(model.config.vision_end_token_id);
-                mm_ids.extend_from_slice(&prompt_ids);
+                if use_chatml {
+                    let mut prefix = String::new();
+                    if let Some(sys) = system_prompt.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                        prefix.push_str("<|im_start|>system\n");
+                        prefix.push_str(sys);
+                        prefix.push_str("<|im_end|>\n");
+                    }
+                    prefix.push_str("<|im_start|>user\n");
+                    mm_ids.extend_from_slice(&tok.encode(&prefix, false));
+                    mm_ids.push(model.config.vision_start_token_id);
+                    mm_ids.resize(mm_ids.len() + n_img_toks, model.config.image_token_id);
+                    mm_ids.push(model.config.vision_end_token_id);
+                    let mut suffix = format!("{prompt}<|im_end|>\n<|im_start|>assistant\n");
+                    if crate::chat::supports_think(&tok) {
+                        if think {
+                            suffix.push_str("<think>\n");
+                        } else {
+                            suffix.push_str("<think>\n\n</think>\n\n");
+                        }
+                    }
+                    mm_ids.extend_from_slice(&tok.encode(&suffix, false));
+                } else {
+                    mm_ids.push(model.config.vision_start_token_id);
+                    mm_ids.resize(1 + n_img_toks, model.config.image_token_id);
+                    mm_ids.push(model.config.vision_end_token_id);
+                    mm_ids.extend_from_slice(&prompt_ids);
+                }
                 prompt_ids = mm_ids;
                 let _ = model.forward_multimodal(
                     &prompt_ids,
@@ -407,12 +475,23 @@ pub fn run() -> Result<()> {
                     &mut cache,
                     false,
                 )?;
+                let mut utf8 = Utf8Stream::new();
+                if use_chatml && think && crate::chat::supports_think(&tok) {
+                    println!("<think>");
+                }
                 // Continue greedy/sampled generation from the last token
                 let last_tok = *prompt_ids.last().unwrap_or(&0);
                 let (_, stats) = generate(&model, &tok, &mut cache, &[last_tok], &sampling, |id| {
-                    print!("{}", tok.decode(&[id], false));
-                    let _ = std::io::stdout().flush();
+                    let s = utf8.push_token(&tok, id, false);
+                    if !s.is_empty() {
+                        print!("{s}");
+                        let _ = std::io::stdout().flush();
+                    }
                 })?;
+                let rem = utf8.flush();
+                if !rem.is_empty() {
+                    print!("{rem}");
+                }
                 println!();
                 eprintln!(
                     "[multimodal decode: {} tok @ {:.1} tok/s]",
@@ -422,6 +501,10 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
 
+            let mut utf8 = Utf8Stream::new();
+            if use_chatml && think && crate::chat::supports_think(&tok) {
+                println!("<think>");
+            }
             if mtp_k > 0 && model.mtp.is_some() {
                 let (_, mstats) = generate_with_mtp(
                     &model,
@@ -431,10 +514,17 @@ pub fn run() -> Result<()> {
                     sampling.max_new_tokens,
                     mtp_k,
                     |id| {
-                        print!("{}", tok.decode(&[id], false));
-                        let _ = std::io::stdout().flush();
+                        let s = utf8.push_token(&tok, id, false);
+                        if !s.is_empty() {
+                            print!("{s}");
+                            let _ = std::io::stdout().flush();
+                        }
                     },
                 )?;
+                let rem = utf8.flush();
+                if !rem.is_empty() {
+                    print!("{rem}");
+                }
                 println!();
                 eprintln!(
                     "[MTP k={mtp_k} | accepted {}/{} ({:.1}%) | prefill: {:.1} tok/s | decode: {:.1} tok/s]",
@@ -450,9 +540,16 @@ pub fn run() -> Result<()> {
                 );
             } else {
                 let (_, stats) = generate(&model, &tok, &mut cache, &prompt_ids, &sampling, |id| {
-                    print!("{}", tok.decode(&[id], false));
-                    let _ = std::io::stdout().flush();
+                    let s = utf8.push_token(&tok, id, false);
+                    if !s.is_empty() {
+                        print!("{s}");
+                        let _ = std::io::stdout().flush();
+                    }
                 })?;
+                let rem = utf8.flush();
+                if !rem.is_empty() {
+                    print!("{rem}");
+                }
                 println!();
                 eprintln!(
                     "[prefill: {} tok @ {:.1} tok/s | decode: {} tok @ {:.1} tok/s]",
