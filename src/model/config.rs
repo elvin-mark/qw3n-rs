@@ -610,7 +610,9 @@ impl QwenConfig {
             .map(|a| a.len())
             .unwrap_or_else(|| meta_usize("vocab_size", 151936));
         let hidden_size = meta_usize("embedding_length", 2048);
-        let num_hidden_layers = meta_usize("block_count", 24);
+        let total_block_count = meta_usize("block_count", 24);
+        let nextn_predict_layers = meta_usize("nextn_predict_layers", 0);
+        let num_hidden_layers = total_block_count.saturating_sub(nextn_predict_layers);
         let num_attention_heads = meta_usize("attention.head_count", 16);
         let num_key_value_heads = meta_usize("attention.head_count_kv", num_attention_heads);
         let head_dim = meta_usize(

@@ -1600,7 +1600,8 @@ mod tests {
         add_kv!(push_kv_str, "general.architecture", "qwen4exp");
         add_kv!(push_kv_u32, "qwen4exp.vocab_size", vocab as u32);
         add_kv!(push_kv_u32, "qwen4exp.embedding_length", hidden as u32);
-        add_kv!(push_kv_u32, "qwen4exp.block_count", 2);
+        add_kv!(push_kv_u32, "qwen4exp.block_count", 3);
+        add_kv!(push_kv_u32, "qwen4exp.nextn_predict_layers", 1);
         add_kv!(push_kv_u32, "qwen4exp.attention.head_count", n_heads as u32);
         add_kv!(push_kv_u32, "qwen4exp.attention.head_count_kv", n_kv_heads as u32);
         add_kv!(push_kv_u32, "qwen4exp.attention.key_length", head_dim as u32);
