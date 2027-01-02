@@ -372,7 +372,7 @@ impl<'a> VulkanSession<'a> {
         let k = w.in_features;
         let dummy = self.dummy_raw();
         if let Some((qtype_id, row_bytes)) = w.quant {
-            if !matches!(qtype_id, 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30) {
+            if !matches!(qtype_id, 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 30) {
                 return Err(Error::Backend(format!(
                     "unsupported GGML quantization type id {qtype_id} for Vulkan session"
                 )));
@@ -936,6 +936,102 @@ impl<'a> VulkanSession<'a> {
             self.vk.pl_moe_gate_up,
             [x.raw, gu_buf.buffer, meta.raw, act.raw],
             bytes_gu,
+            moe_inter as u32,
+            (seq_len * top_k) as u32,
+            1,
+        )?;
+
+        let pc_dn = [
+            seq_len as u32,
+            top_k as u32,
+            hidden as u32,
+            moe_inter as u32,
+            dn_qt,
+            dn_rb as u32,
+            dn_stride as u32,
+            dn_off as u32,
+            (wts_byte_off / 4) as u32,
+            0u32,
+        ];
+        let bytes_dn = unsafe { std::slice::from_raw_parts(pc_dn.as_ptr() as *const u8, 40) };
+        self.record_dispatch(
+            self.vk.pl_moe_down_reduce,
+            [act.raw, dn_buf.buffer, meta.raw, out.raw],
+            bytes_dn,
+            hidden as u32,
+            seq_len as u32,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_experts_separate_batched(
+        &mut self,
+        x: VulkanBufRef,
+        g_buf: &GpuBuffer,
+        g_off: usize,
+        g_qt: u32,
+        g_rb: usize,
+        g_stride: usize,
+        u_buf: &GpuBuffer,
+        u_off: usize,
+        u_qt: u32,
+        u_rb: usize,
+        u_stride: usize,
+        dn_buf: &GpuBuffer,
+        dn_off: usize,
+        dn_qt: u32,
+        dn_rb: usize,
+        dn_stride: usize,
+        meta: VulkanBufRef,
+        wts_byte_off: usize,
+        act: VulkanBufRef,
+        out: VulkanBufRef,
+        seq_len: usize,
+        top_k: usize,
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let pc_g = [
+            seq_len as u32,
+            top_k as u32,
+            hidden as u32,
+            moe_inter as u32,
+            g_qt,
+            g_rb as u32,
+            g_stride as u32,
+            g_off as u32,
+            u32::from(is_silu),
+            1u32, // gate-only
+        ];
+        let bytes_g = unsafe { std::slice::from_raw_parts(pc_g.as_ptr() as *const u8, 40) };
+        self.record_dispatch(
+            self.vk.pl_moe_gate_up,
+            [x.raw, g_buf.buffer, meta.raw, act.raw],
+            bytes_g,
+            moe_inter as u32,
+            (seq_len * top_k) as u32,
+            1,
+        )?;
+
+        let pc_u = [
+            seq_len as u32,
+            top_k as u32,
+            hidden as u32,
+            moe_inter as u32,
+            u_qt,
+            u_rb as u32,
+            u_stride as u32,
+            u_off as u32,
+            u32::from(is_silu),
+            2u32, // up + act(gate) * up
+        ];
+        let bytes_u = unsafe { std::slice::from_raw_parts(pc_u.as_ptr() as *const u8, 40) };
+        self.record_dispatch(
+            self.vk.pl_moe_gate_up,
+            [x.raw, u_buf.buffer, meta.raw, act.raw],
+            bytes_u,
             moe_inter as u32,
             (seq_len * top_k) as u32,
             1,

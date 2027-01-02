@@ -81,6 +81,7 @@ pub struct MetalBackend {
     pso_mlp_gate_up_geglu: Id,
     pso_mlp_gate_up_geglu_q4_0_batch: Id,
     pso_moe_gate_up_geglu: Id,
+    pso_moe_gate_up_sep_geglu: Id,
     pso_moe_down_reduce: Id,
     pso_rmsnorm: Id,
     pso_rmsnorm_residual_add: Id,
@@ -127,6 +128,7 @@ impl Drop for MetalBackend {
                 self.pso_mlp_gate_up_geglu,
                 self.pso_mlp_gate_up_geglu_q4_0_batch,
                 self.pso_moe_gate_up_geglu,
+                self.pso_moe_gate_up_sep_geglu,
                 self.pso_moe_down_reduce,
                 self.pso_rmsnorm,
                 self.pso_rmsnorm_residual_add,
@@ -259,6 +261,7 @@ impl MetalBackend {
             let pso_mlp_gate_up_geglu = make_pso("mlp_gate_up_geglu")?;
             let pso_mlp_gate_up_geglu_q4_0_batch = make_pso("mlp_gate_up_geglu_q4_0_batch")?;
             let pso_moe_gate_up_geglu = make_pso("moe_gate_up_geglu_quant")?;
+            let pso_moe_gate_up_sep_geglu = make_pso("moe_gate_up_sep_geglu_quant")?;
             let pso_moe_down_reduce = make_pso("moe_down_reduce_quant")?;
             let pso_rmsnorm = make_pso("rmsnorm_f32")?;
             let pso_rmsnorm_residual_add = make_pso("rmsnorm_residual_add_f32")?;
@@ -342,6 +345,7 @@ impl MetalBackend {
                 pso_mlp_gate_up_geglu,
                 pso_mlp_gate_up_geglu_q4_0_batch,
                 pso_moe_gate_up_geglu,
+                pso_moe_gate_up_sep_geglu,
                 pso_moe_down_reduce,
                 pso_rmsnorm,
                 pso_rmsnorm_residual_add,
@@ -1197,6 +1201,209 @@ impl MetalBackend {
         }
     }
 
+    /// Single-submission fused top-K MoE for separate `gate_exps` + `up_exps` + `down_exps` on Metal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k_separate_quantized_resident(
+        &self,
+        x_tok: &[f32],
+        g_buf: &MetalBuffer,
+        g_byte_offset: usize,
+        g_qtype: u32,
+        g_row_bytes: usize,
+        g_expert_stride: usize,
+        u_buf: &MetalBuffer,
+        u_byte_offset: usize,
+        u_qtype: u32,
+        u_row_bytes: usize,
+        u_expert_stride: usize,
+        dn_buf: &MetalBuffer,
+        dn_byte_offset: usize,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_expert_stride: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<Vec<f32>> {
+        validate_metal_qtype(g_qtype)?;
+        validate_metal_qtype(u_qtype)?;
+        validate_metal_qtype(dn_qtype)?;
+        let top_k = expert_ids.len();
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Error::Backend("Metal scratch mutex poisoned".into()))?;
+        let [s0, s1, s2, s3, s4, ..] = &mut sc.slots;
+        let x_buf = self.ensure_scratch(s0, hidden * 4)?;
+        let ids_buf = self.ensure_scratch(s1, (top_k * 4).max(16))?;
+        let wts_buf = self.ensure_scratch(s2, (top_k * 4).max(16))?;
+        let act_buf = self.ensure_scratch(s3, top_k * moe_inter * 4)?;
+        let out_buf = self.ensure_scratch(s4, hidden * 4)?;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                x_tok.as_ptr() as *const u8,
+                x_buf.contents_mut(),
+                hidden * 4,
+            );
+            ptr::copy_nonoverlapping(
+                expert_ids.as_ptr() as *const u8,
+                ids_buf.contents_mut(),
+                top_k * 4,
+            );
+            ptr::copy_nonoverlapping(
+                expert_weights.as_ptr() as *const u8,
+                wts_buf.contents_mut(),
+                top_k * 4,
+            );
+
+            let (_pool, cmd, enc) = self.begin_cmd()?;
+
+            #[repr(C)]
+            struct MoeSepParams {
+                seq_len: u32,
+                top_k: u32,
+                moe_inter: u32,
+                hidden: u32,
+                g_qtype: u32,
+                g_row_bytes: u32,
+                u_qtype: u32,
+                u_row_bytes: u32,
+                mode: u32,
+                _pad: u32,
+                g_expert_stride: u64,
+                u_expert_stride: u64,
+            }
+            #[repr(C)]
+            struct MoeParams {
+                seq_len: u32,
+                top_k: u32,
+                moe_inter: u32,
+                hidden: u32,
+                qtype: u32,
+                row_bytes: u32,
+                mode: u32,
+                _pad: u32,
+                expert_stride: u64,
+            }
+
+            let p1 = MoeSepParams {
+                seq_len: 1,
+                top_k: top_k as u32,
+                moe_inter: moe_inter as u32,
+                hidden: hidden as u32,
+                g_qtype,
+                g_row_bytes: g_row_bytes as u32,
+                u_qtype,
+                u_row_bytes: u_row_bytes as u32,
+                mode: if is_silu { 1 } else { 0 },
+                _pad: 0,
+                g_expert_stride: g_expert_stride as u64,
+                u_expert_stride: u_expert_stride as u64,
+            };
+            self.handle
+                .fns
+                .msg1_void(enc, self.sel_set_pso, self.pso_moe_gate_up_sep_geglu);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, x_buf.raw(), 0, 0);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, g_buf.raw(), g_byte_offset, 1);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, u_buf.raw(), u_byte_offset, 2);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, ids_buf.raw(), 0, 3);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, act_buf.raw(), 0, 4);
+            self.handle.fns.set_bytes(
+                enc,
+                self.sel_set_bytes,
+                &p1 as *const MoeSepParams as *const c_void,
+                std::mem::size_of::<MoeSepParams>(),
+                5,
+            );
+            self.handle.fns.dispatch_threadgroups(
+                enc,
+                self.sel_dispatch,
+                MTLSize {
+                    width: moe_inter.div_ceil(4),
+                    height: top_k,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            );
+
+            let p2 = MoeParams {
+                seq_len: 1,
+                top_k: top_k as u32,
+                moe_inter: moe_inter as u32,
+                hidden: hidden as u32,
+                qtype: dn_qtype,
+                row_bytes: dn_row_bytes as u32,
+                mode: 0,
+                _pad: 0,
+                expert_stride: dn_expert_stride as u64,
+            };
+            self.handle
+                .fns
+                .msg1_void(enc, self.sel_set_pso, self.pso_moe_down_reduce);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, act_buf.raw(), 0, 0);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, dn_buf.raw(), dn_byte_offset, 1);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, ids_buf.raw(), 0, 2);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, wts_buf.raw(), 0, 3);
+            self.handle
+                .fns
+                .set_buffer(enc, self.sel_set_buf, out_buf.raw(), 0, 4);
+            self.handle.fns.set_bytes(
+                enc,
+                self.sel_set_bytes,
+                &p2 as *const MoeParams as *const c_void,
+                std::mem::size_of::<MoeParams>(),
+                5,
+            );
+            self.handle.fns.dispatch_threadgroups(
+                enc,
+                self.sel_dispatch,
+                MTLSize {
+                    width: hidden.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            );
+
+            self.finish_cmd(cmd, enc);
+            let mut out = vec![0.0f32; hidden];
+            ptr::copy_nonoverlapping(
+                out_buf.contents_mut() as *const f32,
+                out.as_mut_ptr(),
+                hidden,
+            );
+            Ok(out)
+        }
+    }
+
     pub fn rmsnorm(
         &self,
         x: &[f32],
@@ -1844,7 +2051,7 @@ fn query_os_page_size() -> usize {
 
 fn validate_metal_qtype(qtype_id: u32) -> Result<()> {
     match qtype_id {
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => Ok(()),
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 30 => Ok(()),
         _ => Err(Error::Backend(format!(
             "unsupported GGML quantization type id {qtype_id} for Metal backend"
         ))),

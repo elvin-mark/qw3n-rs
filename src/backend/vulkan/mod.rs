@@ -682,7 +682,7 @@ impl VulkanBackend {
         n: usize,
         k: usize,
     ) -> Result<Vec<f32>> {
-        if !matches!(qtype_id, 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30) {
+        if !matches!(qtype_id, 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 30) {
             return Err(Error::Backend(format!(
                 "unsupported GGML quantization type id {qtype_id} for Vulkan backend"
             )));
@@ -1506,6 +1506,75 @@ impl VulkanBackend {
             }
         }
     }
+
+    /// Single-submission fused top-K MoE for separate `gate_exps` + `up_exps` + `down_exps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k_separate_quantized_resident(
+        &self,
+        x_tok: &[f32],
+        g_buf: &GpuBuffer,
+        g_off: usize,
+        g_qt: u32,
+        g_rb: usize,
+        g_stride: usize,
+        u_buf: &GpuBuffer,
+        u_off: usize,
+        u_qt: u32,
+        u_rb: usize,
+        u_stride: usize,
+        dn_buf: &GpuBuffer,
+        dn_off: usize,
+        dn_qt: u32,
+        dn_rb: usize,
+        dn_stride: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<Vec<f32>> {
+        let top_k = expert_ids.len();
+        let mut sess = self.begin_session()?;
+        let x_ref = sess.ensure_slot(VK_SCRATCH_H, hidden * 4)?;
+        let meta_ref = sess.ensure_slot(VK_SCRATCH_MOE_META, top_k * 8)?;
+        let act_ref = sess.ensure_slot(VK_SCRATCH_MLP_ACT, top_k * moe_inter * 4)?;
+        let out_ref = sess.ensure_slot(VK_SCRATCH_FF_OUT, hidden * 4)?;
+        sess.write_f32(x_ref, x_tok);
+        let mut meta_f32 = Vec::with_capacity(top_k * 2);
+        for &id in expert_ids {
+            meta_f32.push(f32::from_bits(id));
+        }
+        meta_f32.extend_from_slice(expert_weights);
+        sess.write_f32(meta_ref, &meta_f32);
+        sess.moe_experts_separate_batched(
+            x_ref,
+            g_buf,
+            g_off,
+            g_qt,
+            g_rb,
+            g_stride,
+            u_buf,
+            u_off,
+            u_qt,
+            u_rb,
+            u_stride,
+            dn_buf,
+            dn_off,
+            dn_qt,
+            dn_rb,
+            dn_stride,
+            meta_ref,
+            top_k * 4,
+            act_ref,
+            out_ref,
+            1,
+            top_k,
+            hidden,
+            moe_inter,
+            is_silu,
+        )?;
+        sess.read_f32(out_ref, 0, hidden)
+    }
 }
 
 impl Drop for VulkanBackend {
@@ -2139,5 +2208,73 @@ mod tests {
             sess.read_u32_scalar(bo).unwrap()
         };
         assert_eq!(got_idx, 3141, "session argmax mismatch");
+    }
+
+    #[test]
+    fn vulkan_quant_extended_types_match_cpu() {
+        let Ok(vk) = VulkanBackend::new() else {
+            return;
+        };
+        use crate::formats::gguf::GgmlType;
+        let k = 256usize;
+        let n = 16usize;
+        let m = 2usize;
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32 * 0.137).sin()) * 0.75)
+            .collect();
+        for qtype in [
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::IQ4NL,
+            GgmlType::IQ3S,
+            GgmlType::IQ4XS,
+        ] {
+            let rb = qtype.row_bytes(k);
+            let mut raw = vec![0u8; n * rb];
+            let mut s = 0x1234_5678u32 ^ (qtype as u32 * 997);
+            for b in &mut raw {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (s >> 24) as u8;
+            }
+            // Set valid small F16 scales so no NaN/Inf from random f16 exponent bits
+            let f16_one = 0x3C00u16.to_le_bytes();
+            let f16_half = 0x3800u16.to_le_bytes();
+            for row in 0..n {
+                let r = &mut raw[row * rb..(row + 1) * rb];
+                match qtype {
+                    GgmlType::Q2K => {
+                        r[80..82].copy_from_slice(&f16_one);
+                        r[82..84].copy_from_slice(&f16_half);
+                    }
+                    GgmlType::Q3K => {
+                        r[108..110].copy_from_slice(&f16_one);
+                    }
+                    GgmlType::IQ4NL => {
+                        for blk in 0..(k / 32) {
+                            r[blk * 18..blk * 18 + 2].copy_from_slice(&f16_half);
+                        }
+                    }
+                    GgmlType::IQ3S | GgmlType::IQ4XS => {
+                        r[0..2].copy_from_slice(&f16_half);
+                    }
+                    _ => {}
+                }
+            }
+            let cpu_out = crate::backend::cpu::matmul_nt_quantized(&a, &raw, qtype, m, n, k, 2);
+            let gpu_buf = vk.create_device_buffer_bytes(&raw).unwrap();
+            let vk_out = vk
+                .matmul_nt_quantized_resident(&a, &gpu_buf, 0, qtype as u32, rb, m, n, k)
+                .unwrap();
+            for i in 0..cpu_out.len() {
+                let diff = (vk_out[i] - cpu_out[i]).abs();
+                let tol = 5e-2 + 2e-2 * cpu_out[i].abs();
+                assert!(
+                    diff < tol,
+                    "Vulkan {qtype:?} mismatch at {i}: vk={} cpu={} diff={diff}",
+                    vk_out[i],
+                    cpu_out[i]
+                );
+            }
+        }
     }
 }

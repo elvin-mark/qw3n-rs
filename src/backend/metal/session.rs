@@ -544,6 +544,135 @@ impl<'a> MetalSession<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_experts_separate_batched(
+        &mut self,
+        x: MetalBufRef,
+        g_buf: &MetalBuffer,
+        g_byte_offset: usize,
+        g_qtype: u32,
+        g_row_bytes: usize,
+        g_stride: usize,
+        u_buf: &MetalBuffer,
+        u_byte_offset: usize,
+        u_qtype: u32,
+        u_row_bytes: usize,
+        u_stride: usize,
+        dn_buf: &MetalBuffer,
+        dn_byte_offset: usize,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_stride: usize,
+        ids_buf: MetalBufRef,
+        wts_buf: MetalBufRef,
+        wts_byte_offset: usize,
+        act_buf: MetalBufRef,
+        out_buf: MetalBufRef,
+        seq_len: usize,
+        top_k: usize,
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        validate_metal_qtype(g_qtype)?;
+        validate_metal_qtype(u_qtype)?;
+        validate_metal_qtype(dn_qtype)?;
+        #[repr(C)]
+        struct MoeSepParams {
+            seq_len: u32,
+            top_k: u32,
+            moe_inter: u32,
+            hidden: u32,
+            g_qtype: u32,
+            g_row_bytes: u32,
+            u_qtype: u32,
+            u_row_bytes: u32,
+            mode: u32,
+            _pad: u32,
+            g_expert_stride: u64,
+            u_expert_stride: u64,
+        }
+        #[repr(C)]
+        struct MoeParams {
+            seq_len: u32,
+            top_k: u32,
+            moe_inter: u32,
+            hidden: u32,
+            qtype: u32,
+            row_bytes: u32,
+            mode: u32,
+            _pad: u32,
+            expert_stride: u64,
+        }
+        let gu_p = MoeSepParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            moe_inter: moe_inter as u32,
+            hidden: hidden as u32,
+            g_qtype,
+            g_row_bytes: g_row_bytes as u32,
+            u_qtype,
+            u_row_bytes: u_row_bytes as u32,
+            mode: if is_silu { 1 } else { 0 },
+            _pad: 0,
+            g_expert_stride: g_stride as u64,
+            u_expert_stride: u_stride as u64,
+        };
+        let dn_p = MoeParams {
+            seq_len: seq_len as u32,
+            top_k: top_k as u32,
+            moe_inter: moe_inter as u32,
+            hidden: hidden as u32,
+            qtype: dn_qtype,
+            row_bytes: dn_row_bytes as u32,
+            mode: 0,
+            _pad: 0,
+            expert_stride: dn_stride as u64,
+        };
+        unsafe {
+            self.set_pso(self.mt.pso_moe_gate_up_sep_geglu);
+            self.set_buf(x.raw, 0, 0);
+            self.set_buf(g_buf.raw(), g_byte_offset, 1);
+            self.set_buf(u_buf.raw(), u_byte_offset, 2);
+            self.set_buf(ids_buf.raw, 0, 3);
+            self.set_buf(act_buf.raw, 0, 4);
+            self.set_bytes(&gu_p, 5);
+            self.dispatch(
+                MTLSize {
+                    width: moe_inter.div_ceil(4),
+                    height: top_k,
+                    depth: seq_len,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            );
+
+            self.set_pso(self.mt.pso_moe_down_reduce);
+            self.set_buf(act_buf.raw, 0, 0);
+            self.set_buf(dn_buf.raw(), dn_byte_offset, 1);
+            self.set_buf(ids_buf.raw, 0, 2);
+            self.set_buf(wts_buf.raw, wts_byte_offset, 3);
+            self.set_buf(out_buf.raw, 0, 4);
+            self.set_bytes(&dn_p, 5);
+            self.dispatch(
+                MTLSize {
+                    width: hidden.div_ceil(4),
+                    height: seq_len,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn rmsnorm(
         &mut self,
         x: MetalBufRef,

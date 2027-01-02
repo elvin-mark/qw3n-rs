@@ -619,6 +619,14 @@ impl Backend {
         !matches!(self, Backend::Cpu { .. })
     }
 
+    /// Number of CPU worker threads to use for CPU-side ops (DeltaNet, PLE, CPU-offloaded MoE).
+    pub fn cpu_threads(&self) -> usize {
+        match self {
+            Backend::Cpu { num_threads } => *num_threads,
+            _ => cpu::default_cpu_threads(),
+        }
+    }
+
     /// Query free GPU VRAM in bytes (CUDA only; returns `None` on CPU/Vulkan/Metal).
     pub fn free_vram_bytes(&self) -> Option<usize> {
         match self {
@@ -628,15 +636,8 @@ impl Backend {
     }
 
     /// Whether this backend has native GPU kernels for `ggml_type` (otherwise weights stay on CPU).
-    pub fn supports_gpu_qtype(&self, qtype: GgmlType) -> bool {
-        match self {
-            Backend::Cpu { .. } => false,
-            Backend::Cuda(_) => true,
-            Backend::Metal(_) | Backend::Vulkan(_) => !matches!(
-                qtype,
-                GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4NL | GgmlType::IQ3S | GgmlType::IQ4XS
-            ),
-        }
+    pub fn supports_gpu_qtype(&self, _qtype: GgmlType) -> bool {
+        !matches!(self, Backend::Cpu { .. })
     }
 
     /// Computes `out[m, n] = x[m, k] @ w[n, k]^T (+ bias)`.
@@ -1117,6 +1118,80 @@ impl Backend {
                 ) {
                     Ok(out) => return out,
                     Err(e) => eprintln!("[CUDA fallback moe_top_k_separate]: {e}"),
+                }
+            }
+        } else if let Backend::Vulkan(vk) = self {
+            if let (
+                Some((g_buf, g_off, g_qt, g_rb, g_stride)),
+                Some((u_buf, u_off, u_qt, u_rb, u_stride)),
+                Some((dn_buf, dn_off, dn_qt, dn_rb, dn_stride)),
+            ) = (
+                WeightMatrix::vulkan_packed_moe_slices(gate_exps),
+                WeightMatrix::vulkan_packed_moe_slices(up_exps),
+                WeightMatrix::vulkan_packed_moe_slices(down_exps),
+            ) {
+                match vk.moe_top_k_separate_quantized_resident(
+                    x_tok,
+                    g_buf,
+                    g_off,
+                    g_qt,
+                    g_rb,
+                    g_stride,
+                    u_buf,
+                    u_off,
+                    u_qt,
+                    u_rb,
+                    u_stride,
+                    dn_buf,
+                    dn_off,
+                    dn_qt,
+                    dn_rb,
+                    dn_stride,
+                    expert_ids,
+                    expert_weights,
+                    hidden,
+                    moe_inter,
+                    is_silu,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => eprintln!("[Vulkan fallback moe_top_k_separate]: {e}"),
+                }
+            }
+        } else if let Backend::Metal(mt) = self {
+            if let (
+                Some((g_buf, g_off, g_qt, g_rb, g_stride)),
+                Some((u_buf, u_off, u_qt, u_rb, u_stride)),
+                Some((dn_buf, dn_off, dn_qt, dn_rb, dn_stride)),
+            ) = (
+                WeightMatrix::metal_packed_moe_slices(gate_exps),
+                WeightMatrix::metal_packed_moe_slices(up_exps),
+                WeightMatrix::metal_packed_moe_slices(down_exps),
+            ) {
+                match mt.moe_top_k_separate_quantized_resident(
+                    x_tok,
+                    g_buf,
+                    g_off,
+                    g_qt,
+                    g_rb,
+                    g_stride,
+                    u_buf,
+                    u_off,
+                    u_qt,
+                    u_rb,
+                    u_stride,
+                    dn_buf,
+                    dn_off,
+                    dn_qt,
+                    dn_rb,
+                    dn_stride,
+                    expert_ids,
+                    expert_weights,
+                    hidden,
+                    moe_inter,
+                    is_silu,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => eprintln!("[Metal fallback moe_top_k_separate]: {e}"),
                 }
             }
         }

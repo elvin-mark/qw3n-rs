@@ -1735,6 +1735,71 @@ __global__ void mlp_gate_up_geglu_dp4a(
     }
 }
 
+// Batched Q8_1 + dp4a GEMM for prefill (M >= 2):
+// Grid: (ceil(N / 8), ceil(M / 4), 1), Block: (32, 2, 1).
+__global__ void matmul_q8_1_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W,
+    float* __restrict__ Y,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes
+) {
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 4u;
+    if (row0 >= N) return;
+    unsigned int t0 = blockIdx.y * 4u;
+    if (t0 >= M) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    const unsigned char* w0 = W + (size_t)row0 * row_bytes;
+    const unsigned char* w1 = (row0 + 1u < N) ? (w0 + (size_t)row_bytes) : w0;
+    const unsigned char* w2 = (row0 + 2u < N) ? (w1 + (size_t)row_bytes) : w0;
+    const unsigned char* w3 = (row0 + 3u < N) ? (w2 + (size_t)row_bytes) : w0;
+    unsigned int t_end = (t0 + 4u < M) ? (t0 + 4u) : M;
+    for (unsigned int t = t0; t < t_end; t++) {
+        const BlockQ8_1* xq_t = Xq + (size_t)t * nb;
+        float s0, s1, s2, s3;
+        dot_q8_1_dp4a_4(xq_t, w0, w1, w2, w3, K, qtype, tid, &s0, &s1, &s2, &s3);
+        if (tid == 0u) {
+            float* yt = Y + (size_t)t * N;
+            yt[row0] = s0;
+            if (row0 + 1u < N) yt[row0 + 1u] = s1;
+            if (row0 + 2u < N) yt[row0 + 2u] = s2;
+            if (row0 + 3u < N) yt[row0 + 3u] = s3;
+        }
+    }
+}
+
+// Batched fused MLP gate+up+GeGLU/SwiGLU using Q8_1 + dp4a for prefill (M >= 2):
+// Grid: (ceil(N / 4), ceil(M / 4), 1), Block: (32, 2, 1).
+__global__ void mlp_gate_up_geglu_dp4a_batch(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    float* __restrict__ Out,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int qtype, unsigned int row_bytes, unsigned int mode
+) {
+    unsigned int row0 = (blockIdx.x * 2u + threadIdx.y) * 2u;
+    if (row0 >= N) return;
+    unsigned int t0 = blockIdx.y * 4u;
+    if (t0 >= M) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int nb = K >> 5;
+    const unsigned char* wg0 = W_gate + (size_t)row0 * row_bytes;
+    const unsigned char* wu0 = W_up   + (size_t)row0 * row_bytes;
+    const unsigned char* wg1 = (row0 + 1u < N) ? (wg0 + (size_t)row_bytes) : wg0;
+    const unsigned char* wu1 = (row0 + 1u < N) ? (wu0 + (size_t)row_bytes) : wu0;
+    unsigned int t_end = (t0 + 4u < M) ? (t0 + 4u) : M;
+    for (unsigned int t = t0; t < t_end; t++) {
+        const BlockQ8_1* xq_t = Xq + (size_t)t * nb;
+        float g0, u0, g1, u1;
+        dot_q8_1_dp4a_4(xq_t, wg0, wu0, wg1, wu1, K, qtype, tid, &g0, &u0, &g1, &u1);
+        if (tid == 0u) {
+            float* ot = Out + (size_t)t * N;
+            ot[row0] = apply_act(g0, mode) * u0;
+            if (row0 + 1u < N) ot[row0 + 1u] = apply_act(g1, mode) * u1;
+        }
+    }
+}
+
 // Fused MoE gate+up+GeGLU using Q8_1 + dp4a for seq_len == 1 (2 rows = 4 weight rows per warp).
 __global__ void moe_gate_up_geglu_dp4a(
     const BlockQ8_1* __restrict__ Xq,

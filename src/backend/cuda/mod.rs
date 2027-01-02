@@ -87,10 +87,12 @@ pub struct CudaBackend {
     pub(super) fn_quantize_q8_1: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_1row: CUfunction,
     pub(super) fn_matvec_q8_1_dp4a_4row: CUfunction,
+    pub(super) fn_matmul_q8_1_dp4a_batch: CUfunction,
     pub(super) fn_mlp_gate_up_geglu: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_q4_0_smem_batch: CUfunction,
     pub(super) fn_mlp_gate_up_geglu_dp4a: CUfunction,
+    pub(super) fn_mlp_gate_up_geglu_dp4a_batch: CUfunction,
     pub(super) fn_rmsnorm: CUfunction,
     pub(super) fn_rmsnorm_residual_add: CUfunction,
     pub(super) fn_rmsnorm_rope_kv: CUfunction,
@@ -213,10 +215,12 @@ impl CudaBackend {
             let fn_quantize_q8_1 = get_fn("quantize_q8_1_f32")?;
             let fn_matvec_q8_1_dp4a_1row = get_fn("matvec_q8_1_dp4a_1row")?;
             let fn_matvec_q8_1_dp4a_4row = get_fn("matvec_q8_1_dp4a_4row")?;
+            let fn_matmul_q8_1_dp4a_batch = get_fn("matmul_q8_1_dp4a_batch")?;
             let fn_mlp_gate_up_geglu = get_fn("mlp_gate_up_geglu")?;
             let fn_mlp_gate_up_geglu_q4_0_smem = get_fn("mlp_gate_up_geglu_q4_0_smem")?;
             let fn_mlp_gate_up_geglu_q4_0_smem_batch = get_fn("mlp_gate_up_geglu_q4_0_smem_batch")?;
             let fn_mlp_gate_up_geglu_dp4a = get_fn("mlp_gate_up_geglu_dp4a")?;
+            let fn_mlp_gate_up_geglu_dp4a_batch = get_fn("mlp_gate_up_geglu_dp4a_batch")?;
             let fn_rmsnorm = get_fn("rmsnorm_f32")?;
             let fn_rmsnorm_residual_add = get_fn("rmsnorm_residual_add_f32")?;
             let fn_rmsnorm_rope_kv = get_fn("rmsnorm_rope_kv_f32")?;
@@ -306,10 +310,12 @@ impl CudaBackend {
                 fn_quantize_q8_1,
                 fn_matvec_q8_1_dp4a_1row,
                 fn_matvec_q8_1_dp4a_4row,
+                fn_matmul_q8_1_dp4a_batch,
                 fn_mlp_gate_up_geglu,
                 fn_mlp_gate_up_geglu_q4_0_smem,
                 fn_mlp_gate_up_geglu_q4_0_smem_batch,
                 fn_mlp_gate_up_geglu_dp4a,
+                fn_mlp_gate_up_geglu_dp4a_batch,
                 fn_rmsnorm,
                 fn_rmsnorm_residual_add,
                 fn_rmsnorm_rope_kv,

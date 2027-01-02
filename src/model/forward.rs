@@ -185,7 +185,10 @@ impl QwenModel {
                             ExpertGateUp::Packed(v) => {
                                 v.first().is_some_and(|w| w.has_gpu_buf())
                             }
-                            ExpertGateUp::Separate { .. } => false,
+                            ExpertGateUp::Separate { gate, up } => {
+                                gate.first().is_some_and(|w| w.has_gpu_buf())
+                                    && up.first().is_some_and(|w| w.has_gpu_buf())
+                            }
                         }
                 }
             };
@@ -228,6 +231,9 @@ impl QwenModel {
         }
         if self.can_use_qwen4_cuda_session(cache) {
             return self.forward_qwen4_cuda(input_ids, cache, all_logits);
+        }
+        if self.can_use_qwen35_cuda_session(cache) {
+            return self.forward_qwen35_cuda(input_ids, cache, all_logits);
         }
 
         let hidden = self.forward_hidden_public(input_ids, cache)?;
@@ -278,6 +284,9 @@ impl QwenModel {
         }
         if self.can_use_qwen4_cuda_session(cache) {
             return self.forward_qwen4_cuda_greedy(input_ids, cache);
+        }
+        if self.can_use_qwen35_cuda_session(cache) {
+            return self.forward_qwen35_cuda_greedy(input_ids, cache);
         }
 
         let hidden = self.forward_hidden_public(input_ids, cache)?;
@@ -819,40 +828,65 @@ impl QwenModel {
         let k_sz = cfg.ple_conv_kernel_size;
         let dilation = ngram_size;
         let state_len = lcache.ple_conv_len; // (k_sz - 1) * dilation
-        let mut conv_out = vec![0.0f32; seq_len * hc_hidden];
+        let has_ple_state = lcache.has_ple_state;
+        let num_threads = self.backend.cpu_threads();
+        let state_ptr = crate::backend::cpu::SyncMutPtr(lcache.ple_conv_state.as_mut_ptr());
+        let gv_ptr = crate::backend::cpu::SyncMutPtr(gated_value.as_mut_ptr());
+        let conv_w = &ple.conv1d_weight;
 
-        for c in 0..hc_hidden {
-            let st_slice = &mut lcache.ple_conv_state[c * state_len..(c + 1) * state_len];
-            let w_slice = &ple.conv1d_weight[c * k_sz..(c + 1) * k_sz];
-
-            // Build [state_len + seq_len] channel sequence
-            let mut seq_buf = vec![0.0f32; state_len + seq_len];
-            if lcache.has_ple_state {
-                seq_buf[..state_len].copy_from_slice(st_slice);
+        let num_chunks = if num_threads <= 1 || hc_hidden < 64 {
+            1
+        } else {
+            (num_threads * 4).min(hc_hidden.div_ceil(32)).max(num_threads).min(hc_hidden)
+        };
+        let chunk_sz = hc_hidden.div_ceil(num_chunks);
+        crate::backend::cpu::parallel_for(num_chunks, num_threads.min(num_chunks), |chunk_idx| {
+            let c_start = chunk_idx * chunk_sz;
+            if c_start >= hc_hidden {
+                return;
             }
-            for t in 0..seq_len {
-                seq_buf[state_len + t] = gated_normed[t * hc_hidden + c];
-            }
-            // Update state with last `state_len` values
-            if state_len > 0 {
-                st_slice.copy_from_slice(&seq_buf[seq_len..seq_len + state_len]);
-            }
-
-            // Compute dilated depthwise conv1d for each output time step t in 0..seq_len
-            for t in 0..seq_len {
-                let mut acc = 0.0f32;
-                for k in 0..k_sz {
-                    let idx = t + k * dilation;
-                    acc += seq_buf[idx] * w_slice[k];
+            let c_end = (c_start + chunk_sz).min(hc_hidden);
+            let total_buf = state_len + seq_len;
+            let mut stack_buf = [0.0f32; 64];
+            let mut heap_buf = if total_buf > 64 {
+                vec![0.0f32; total_buf]
+            } else {
+                Vec::new()
+            };
+            let sp = state_ptr;
+            let gvp = gv_ptr;
+            for c in c_start..c_end {
+                let seq_buf: &mut [f32] = if total_buf <= 64 {
+                    &mut stack_buf[..total_buf]
+                } else {
+                    &mut heap_buf[..total_buf]
+                };
+                // SAFETY: Each chunk owns disjoint channels `c in c_start..c_end`.
+                unsafe {
+                    let st_slice = std::slice::from_raw_parts_mut(sp.0.add(c * state_len), state_len);
+                    let w_slice = &conv_w[c * k_sz..(c + 1) * k_sz];
+                    if has_ple_state {
+                        seq_buf[..state_len].copy_from_slice(st_slice);
+                    } else {
+                        seq_buf[..state_len].fill(0.0);
+                    }
+                    for t in 0..seq_len {
+                        seq_buf[state_len + t] = gated_normed[t * hc_hidden + c];
+                    }
+                    if state_len > 0 {
+                        st_slice.copy_from_slice(&seq_buf[seq_len..seq_len + state_len]);
+                    }
+                    for t in 0..seq_len {
+                        let mut acc = 0.0f32;
+                        for k in 0..k_sz {
+                            acc += seq_buf[t + k * dilation] * w_slice[k];
+                        }
+                        *gvp.0.add(t * hc_hidden + c) += silu(acc);
+                    }
                 }
-                conv_out[t * hc_hidden + c] = silu(acc);
             }
-        }
+        });
         lcache.has_ple_state = true;
-
-        for i in 0..gated_value.len() {
-            gated_value[i] += conv_out[i];
-        }
         gated_value
     }
 
@@ -880,129 +914,165 @@ impl QwenModel {
         let b_raw = self.backend.linear(x, &lin.in_proj_b, None, seq_len);
         let a_raw = self.backend.linear(x, &lin.in_proj_a, None, seq_len);
 
-        // 2. Causal depthwise Conv1d + SiLU with state update
-        // Note: HF `causal_conv1d_update` keeps `conv_state` of length `k_sz`, concatenates
-        // `[conv_state, x]`, updates `conv_state = new[-k_sz:]`, and runs conv1d with padding=0
-        // taking the last `seq_len` outputs. For initial prefill (`!has_linear_state`), it pads
-        // `k_sz - 1` zeros on the left and saves the last `k_sz` inputs (left-padded with zeros if seq_len < k_sz).
+        // 2. Causal depthwise Conv1d + SiLU with state update (parallelized over channels)
         let mut mixed_qkv = vec![0.0f32; seq_len * conv_dim];
         let state_len = k_sz;
-        for c in 0..conv_dim {
-            let st_slice = &mut lcache.conv_state[c * state_len..(c + 1) * state_len];
-            let w_slice = &lin.conv1d_weight.host[c * k_sz..(c + 1) * k_sz];
+        let has_lin_state = lcache.has_linear_state;
+        let num_threads = self.backend.cpu_threads();
+        let conv_state_ptr = crate::backend::cpu::SyncMutPtr(lcache.conv_state.as_mut_ptr());
+        let mixed_qkv_ptr = crate::backend::cpu::SyncMutPtr(mixed_qkv.as_mut_ptr());
+        let conv_w = &lin.conv1d_weight.host;
 
-            let mut buf = vec![0.0f32; state_len + seq_len];
-            if lcache.has_linear_state {
-                buf[..state_len].copy_from_slice(st_slice);
+        let conv_chunks = if num_threads <= 1 || conv_dim < 64 {
+            1
+        } else {
+            (num_threads * 4).min(conv_dim.div_ceil(32)).max(num_threads).min(conv_dim)
+        };
+        let conv_chunk_sz = conv_dim.div_ceil(conv_chunks);
+        crate::backend::cpu::parallel_for(conv_chunks, num_threads.min(conv_chunks), |chunk_idx| {
+            let c_start = chunk_idx * conv_chunk_sz;
+            if c_start >= conv_dim {
+                return;
             }
-            for t in 0..seq_len {
-                buf[state_len + t] = mixed_qkv_in[t * conv_dim + c];
-            }
-            // Update state with last `k_sz` elements of `buf`
-            st_slice.copy_from_slice(&buf[seq_len..seq_len + state_len]);
-
-            // Causal conv1d: for output step `t`, window ends at `state_len + t`,
-            // so taps are `buf[state_len + t - (k_sz - 1) + k] = buf[t + 1 + k]`
-            for t in 0..seq_len {
-                let mut acc = 0.0f32;
-                let base = t + 1;
-                for k in 0..k_sz {
-                    acc += buf[base + k] * w_slice[k];
+            let c_end = (c_start + conv_chunk_sz).min(conv_dim);
+            let total_buf = state_len + seq_len;
+            let mut stack_buf = [0.0f32; 64];
+            let mut heap_buf = if total_buf > 64 {
+                vec![0.0f32; total_buf]
+            } else {
+                Vec::new()
+            };
+            let csp = conv_state_ptr;
+            let mqp = mixed_qkv_ptr;
+            for c in c_start..c_end {
+                let buf: &mut [f32] = if total_buf <= 64 {
+                    &mut stack_buf[..total_buf]
+                } else {
+                    &mut heap_buf[..total_buf]
+                };
+                // SAFETY: Each chunk owns disjoint channels `c in c_start..c_end`.
+                unsafe {
+                    let st_slice = std::slice::from_raw_parts_mut(csp.0.add(c * state_len), state_len);
+                    let w_slice = &conv_w[c * k_sz..(c + 1) * k_sz];
+                    if has_lin_state {
+                        buf[..state_len].copy_from_slice(st_slice);
+                    } else {
+                        buf[..state_len].fill(0.0);
+                    }
+                    for t in 0..seq_len {
+                        buf[state_len + t] = mixed_qkv_in[t * conv_dim + c];
+                    }
+                    st_slice.copy_from_slice(&buf[seq_len..seq_len + state_len]);
+                    for t in 0..seq_len {
+                        let mut acc = 0.0f32;
+                        let base = t + 1;
+                        for k in 0..k_sz {
+                            acc += buf[base + k] * w_slice[k];
+                        }
+                        *mqp.0.add(t * conv_dim + c) = silu(acc);
+                    }
                 }
-                mixed_qkv[t * conv_dim + c] = silu(acc);
             }
-        }
+        });
         lcache.has_linear_state = true;
 
-        // 3. Recurrent Gated Delta Rule (mathematically identical to chunked rule in FP32!)
+        // 3 + 4. Recurrent Gated Delta Rule + RMSNormGated (parallelized across `num_v_heads`)
         let v_per_k = num_v_heads / num_k_heads;
         let q_scale = 1.0 / (head_k_dim as f32).sqrt();
         let mut core_out = vec![0.0f32; seq_len * value_dim];
+        let rec_state_ptr = crate::backend::cpu::SyncMutPtr(lcache.recurrent_state.as_mut_ptr());
+        let core_out_ptr = crate::backend::cpu::SyncMutPtr(core_out.as_mut_ptr());
+        let v_heads_tiled = cfg.linear_v_heads_tiled;
+        let rms_eps = cfg.rms_norm_eps;
+        let out_gate_sigmoid = cfg.output_gate_is_sigmoid;
+        let a_log = &lin.a_log.host;
+        let dt_bias = &lin.dt_bias.host;
+        let norm_w = &lin.norm_weight.host;
 
-        let mut q_buf = vec![0.0f32; head_k_dim];
-        let mut k_buf = vec![0.0f32; head_k_dim];
-        let mut kv_mem = vec![0.0f32; head_v_dim];
+        crate::backend::cpu::parallel_for(num_v_heads, num_threads.min(num_v_heads), |vh| {
+            let kh = if v_heads_tiled {
+                vh % num_k_heads
+            } else {
+                vh / v_per_k
+            };
+            let mut q_buf = vec![0.0f32; head_k_dim];
+            let mut k_buf = vec![0.0f32; head_k_dim];
+            let mut kv_mem = vec![0.0f32; head_v_dim];
+            let s_off = vh * head_k_dim * head_v_dim;
+            let rsp = rec_state_ptr;
+            let cop = core_out_ptr;
+            let a_exp = -a_log[vh].exp();
+            let dt_b = dt_bias[vh];
 
-        for t in 0..seq_len {
-            let row = &mixed_qkv[t * conv_dim..(t + 1) * conv_dim];
-            let q_all = &row[0..key_dim];
-            let k_all = &row[key_dim..2 * key_dim];
-            let v_all = &row[2 * key_dim..conv_dim];
+            // SAFETY: Each `vh` owns its disjoint `[head_k_dim * head_v_dim]` state slice and
+            // its disjoint `(t * num_v_heads + vh) * head_v_dim` output slice for every `t`.
+            unsafe {
+                let state = std::slice::from_raw_parts_mut(rsp.0.add(s_off), head_k_dim * head_v_dim);
+                for t in 0..seq_len {
+                    let row = &mixed_qkv[t * conv_dim..(t + 1) * conv_dim];
+                    let q_all = &row[0..key_dim];
+                    let k_all = &row[key_dim..2 * key_dim];
+                    let v_all = &row[2 * key_dim..conv_dim];
 
-            for vh in 0..num_v_heads {
-                let kh = if cfg.linear_v_heads_tiled {
-                    vh % num_k_heads
-                } else {
-                    vh / v_per_k
-                };
-                q_buf.copy_from_slice(&q_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
-                k_buf.copy_from_slice(&k_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
-                l2norm_inplace(&mut q_buf, 1e-6);
-                l2norm_inplace(&mut k_buf, 1e-6);
-                for x in &mut q_buf {
-                    *x *= q_scale;
-                }
-
-                let v_t = &v_all[vh * head_v_dim..(vh + 1) * head_v_dim];
-                let beta_t = sigmoid(b_raw[t * num_v_heads + vh]);
-                let g_t = -lin.a_log.host[vh].exp() * softplus(a_raw[t * num_v_heads + vh] + lin.dt_bias.host[vh]);
-                let decay_t = g_t.exp();
-
-                // State slice: [head_k_dim, head_v_dim]
-                let s_off = vh * head_k_dim * head_v_dim;
-                let state = &mut lcache.recurrent_state[s_off..s_off + head_k_dim * head_v_dim];
-
-                // 3a. Decay state & read kv_mem = sum_k(state[k, :] * k_t[k])
-                kv_mem.fill(0.0);
-                for ki in 0..head_k_dim {
-                    let kk = k_buf[ki];
-                    let s_row = &mut state[ki * head_v_dim..(ki + 1) * head_v_dim];
-                    for vi in 0..head_v_dim {
-                        let sv = s_row[vi] * decay_t;
-                        s_row[vi] = sv;
-                        kv_mem[vi] += sv * kk;
+                    q_buf.copy_from_slice(&q_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
+                    k_buf.copy_from_slice(&k_all[kh * head_k_dim..(kh + 1) * head_k_dim]);
+                    l2norm_inplace(&mut q_buf, 1e-6);
+                    l2norm_inplace(&mut k_buf, 1e-6);
+                    for x in &mut q_buf {
+                        *x *= q_scale;
                     }
-                }
 
-                // 3b. Delta update: state[k, v] += k_t[k] * (v_t[v] - kv_mem[v]) * beta_t
-                //     and output: out[v] = sum_k(state[k, v] * q_t[k])
-                let out_slice = &mut core_out[(t * num_v_heads + vh) * head_v_dim..(t * num_v_heads + vh + 1) * head_v_dim];
-                out_slice.fill(0.0);
-                for ki in 0..head_k_dim {
-                    let kk = k_buf[ki];
-                    let qq = q_buf[ki];
-                    let s_row = &mut state[ki * head_v_dim..(ki + 1) * head_v_dim];
-                    for vi in 0..head_v_dim {
-                        let delta = (v_t[vi] - kv_mem[vi]) * beta_t;
-                        let sv = s_row[vi] + kk * delta;
-                        s_row[vi] = sv;
-                        out_slice[vi] += sv * qq;
+                    let v_t = &v_all[vh * head_v_dim..(vh + 1) * head_v_dim];
+                    let beta_t = sigmoid(b_raw[t * num_v_heads + vh]);
+                    let g_t = a_exp * softplus(a_raw[t * num_v_heads + vh] + dt_b);
+                    let decay_t = g_t.exp();
+
+                    // 3a. Decay state & read kv_mem = sum_k(state[k, :] * k_t[k])
+                    kv_mem.fill(0.0);
+                    for ki in 0..head_k_dim {
+                        let kk = k_buf[ki];
+                        let s_row = &mut state[ki * head_v_dim..(ki + 1) * head_v_dim];
+                        for vi in 0..head_v_dim {
+                            let sv = s_row[vi] * decay_t;
+                            s_row[vi] = sv;
+                            kv_mem[vi] += sv * kk;
+                        }
+                    }
+
+                    // 3b. Delta update + output
+                    let off = (t * num_v_heads + vh) * head_v_dim;
+                    let out_slice = std::slice::from_raw_parts_mut(cop.0.add(off), head_v_dim);
+                    out_slice.fill(0.0);
+                    for ki in 0..head_k_dim {
+                        let kk = k_buf[ki];
+                        let qq = q_buf[ki];
+                        let s_row = &mut state[ki * head_v_dim..(ki + 1) * head_v_dim];
+                        for vi in 0..head_v_dim {
+                            let delta = (v_t[vi] - kv_mem[vi]) * beta_t;
+                            let sv = s_row[vi] + kk * delta;
+                            s_row[vi] = sv;
+                            out_slice[vi] += sv * qq;
+                        }
+                    }
+
+                    // 4. RMSNormGated (1-centered norm_weight, gated by silu(z) or sigmoid(z))
+                    let z_row = &z[off..off + head_v_dim];
+                    let mut ss = 0.0f32;
+                    for &v in out_slice.iter() {
+                        ss += v * v;
+                    }
+                    let inv = 1.0 / (ss / head_v_dim as f32 + rms_eps).sqrt();
+                    for d in 0..head_v_dim {
+                        let g = if out_gate_sigmoid {
+                            sigmoid(z_row[d])
+                        } else {
+                            silu(z_row[d])
+                        };
+                        out_slice[d] = out_slice[d] * inv * norm_w[d] * g;
                     }
                 }
             }
-        }
-
-        // 4. RMSNormGated (1-centered norm_weight, gated by silu(z) or sigmoid(z))
-        for t in 0..seq_len {
-            for vh in 0..num_v_heads {
-                let off = (t * num_v_heads + vh) * head_v_dim;
-                let row = &mut core_out[off..off + head_v_dim];
-                let z_row = &z[off..off + head_v_dim];
-                let mut ss = 0.0f32;
-                for &v in row.iter() {
-                    ss += v * v;
-                }
-                let inv = 1.0 / (ss / head_v_dim as f32 + cfg.rms_norm_eps).sqrt();
-                for d in 0..head_v_dim {
-                    let g = if cfg.output_gate_is_sigmoid {
-                        sigmoid(z_row[d])
-                    } else {
-                        silu(z_row[d])
-                    };
-                    row[d] = row[d] * inv * lin.norm_weight.host[d] * g;
-                }
-            }
-        }
+        });
 
         // 5. Output projection
         self.backend.linear(&core_out, &lin.out_proj, None, seq_len)

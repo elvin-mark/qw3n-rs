@@ -1,4 +1,4 @@
-use crate::backend::cuda::CudaBuffer;
+use crate::backend::cuda::{CudaBuffer, CudaGraphExec};
 use crate::backend::metal::MetalBuffer;
 use crate::backend::vulkan::GpuBuffer;
 use crate::formats::safetensors::{f16_to_f32, f32_to_f16};
@@ -284,6 +284,16 @@ pub struct QwenCache {
     pub rope_delta: isize,
     /// Full 3D `[T, H, W]` position history (used by Qwen4 QSA Indexer on multimodal prompts).
     pub history_pos_3d: Vec<[usize; 3]>,
+    /// Cached CUDA Graph executable for single-token decode (invalidated on KV/scratch realloc or reset).
+    pub cu_decode_graph: Option<CudaDecodeGraph>,
+}
+
+/// Captured CUDA Graph for single-token decode along with buffer-address validation keys.
+pub struct CudaDecodeGraph {
+    pub exec: CudaGraphExec,
+    pub scratch_gen: u64,
+    pub kv_ptrs: Vec<(u64, u64)>,
+    pub greedy: bool,
 }
 
 /// Lightweight snapshot of recurrent/conv/indexer state for lossless MTP rollback.
@@ -320,6 +330,7 @@ impl QwenCache {
             gpu_kv_cap: 0,
             rope_delta: 0,
             history_pos_3d: Vec::new(),
+            cu_decode_graph: None,
         }
     }
 
@@ -405,6 +416,7 @@ impl QwenCache {
         self.gpu_kv_len = 0;
         self.rope_delta = 0;
         self.history_pos_3d.clear();
+        self.cu_decode_graph = None;
         for layer in &mut self.layers {
             layer.reset(self.eos_id);
         }

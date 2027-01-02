@@ -274,12 +274,6 @@ impl QwenModel {
                     sess.linear(act_buf, 0, mlp.down_proj.metal_desc().unwrap(), ff_out_buf, seq_len)?;
                 }
                 FeedForward::Moe(moe) => {
-                    let ExpertGateUp::Packed(gu) = &moe.gate_up else {
-                        return Err(Error::Backend("MetalSession MoE requires packed experts".into()));
-                    };
-                    let (gu_buf, gu_off, gu_qt, gu_rb, gu_stride) =
-                        WeightMatrix::metal_packed_moe_slices(gu)
-                            .ok_or_else(|| Error::Backend("MoE gate_up missing packed Metal buf".into()))?;
                     let (dn_buf, dn_off, dn_qt, dn_rb, dn_stride) =
                         WeightMatrix::metal_packed_moe_slices(&moe.down_exps)
                             .ok_or_else(|| Error::Backend("MoE down missing packed Metal buf".into()))?;
@@ -309,29 +303,32 @@ impl QwenModel {
                         ne,
                         top_k,
                     );
-                    sess.moe_experts_batched(
-                        normed_buf,
-                        gu_buf,
-                        gu_off,
-                        gu_qt,
-                        gu_rb,
-                        gu_stride,
-                        dn_buf,
-                        dn_off,
-                        dn_qt,
-                        dn_rb,
-                        dn_stride,
-                        ids_buf,
-                        wts_buf,
-                        0,
-                        h1_buf,
-                        ff_out_buf,
-                        seq_len,
-                        top_k,
-                        h_dim,
-                        moe_inter,
-                        true,
-                    )?;
+                    match &moe.gate_up {
+                        ExpertGateUp::Packed(gu) => {
+                            let (gu_buf, gu_off, gu_qt, gu_rb, gu_stride) =
+                                WeightMatrix::metal_packed_moe_slices(gu)
+                                    .ok_or_else(|| Error::Backend("MoE gate_up missing packed Metal buf".into()))?;
+                            sess.moe_experts_batched(
+                                normed_buf, gu_buf, gu_off, gu_qt, gu_rb, gu_stride, dn_buf,
+                                dn_off, dn_qt, dn_rb, dn_stride, ids_buf, wts_buf, 0, h1_buf,
+                                ff_out_buf, seq_len, top_k, h_dim, moe_inter, true,
+                            )?;
+                        }
+                        ExpertGateUp::Separate { gate, up } => {
+                            let (g_buf, g_off, g_qt, g_rb, g_stride) =
+                                WeightMatrix::metal_packed_moe_slices(gate)
+                                    .ok_or_else(|| Error::Backend("MoE gate missing packed Metal buf".into()))?;
+                            let (u_buf, u_off, u_qt, u_rb, u_stride) =
+                                WeightMatrix::metal_packed_moe_slices(up)
+                                    .ok_or_else(|| Error::Backend("MoE up missing packed Metal buf".into()))?;
+                            sess.moe_experts_separate_batched(
+                                normed_buf, g_buf, g_off, g_qt, g_rb, g_stride, u_buf, u_off,
+                                u_qt, u_rb, u_stride, dn_buf, dn_off, dn_qt, dn_rb, dn_stride,
+                                ids_buf, wts_buf, 0, h1_buf, ff_out_buf, seq_len, top_k, h_dim,
+                                moe_inter, true,
+                            )?;
+                        }
+                    }
                 }
             }
             sess.ple_combine(h_buf, ff_out_buf, h_buf, seq_len * h_dim, 1.0);
