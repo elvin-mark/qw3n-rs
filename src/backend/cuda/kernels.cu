@@ -3030,8 +3030,9 @@ __global__ void moe_topk_softmax_f32(
         float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
         for (unsigned int k = 0u; k < top_k; ++k) {
             unsigned int id = sel_ids[k];
+            float sc = (per_expert_scale != nullptr) ? per_expert_scale[id] : 1.0f;
             out_ids[(size_t)t * top_k + k] = id;
-            out_wts[(size_t)t * top_k + k] = (sel_p[k] * inv_w) * per_expert_scale[id];
+            out_wts[(size_t)t * top_k + k] = (sel_p[k] * inv_w) * sc;
         }
     }
 }

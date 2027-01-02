@@ -283,14 +283,9 @@ impl QwenModel {
                         sess.ensure_slot(SCRATCH_MOE_H1, seq_len * top_k * moe_inter * 4)?;
 
                     sess.linear(normed_ptr, moe.router.cuda_desc().unwrap(), scores_ptr, seq_len)?;
-                    let ones = vec![1.0f32; ne];
-                    let ones_buf = match &self.backend {
-                        Backend::Cuda(cu) => cu.create_buffer_f32(&ones)?,
-                        _ => unreachable!(),
-                    };
                     sess.moe_topk_softmax(
                         scores_ptr,
-                        ones_buf.ptr(),
+                        None,
                         ids_ptr,
                         wts_ptr,
                         seq_len,
@@ -431,13 +426,6 @@ impl QwenModel {
             1 => nkvh * hd * 2,
             2 => nkvh * (hd / 32) * 34,
             _ => unreachable!(),
-        };
-
-        // One shared `ones` buffer for MoE top-k softmax (reused across all 40 layers)
-        let moe_ones_buf = if cfg.num_experts > 0 {
-            Some(cu.create_buffer_f32(&vec![1.0f32; cfg.num_experts])?)
-        } else {
-            None
         };
 
         let mut sess = cu.begin_session()?;
@@ -679,7 +667,7 @@ impl QwenModel {
                                     )?;
                                     sess.moe_topk_softmax(
                                         scores_ptr,
-                                        moe_ones_buf.as_ref().unwrap().ptr(),
+                                        None,
                                         ids_ptr,
                                         wts_ptr,
                                         seq_len,
@@ -712,7 +700,7 @@ impl QwenModel {
                                     )?;
                                     sess.moe_topk_softmax(
                                         scores_ptr,
-                                        moe_ones_buf.as_ref().unwrap().ptr(),
+                                        None,
                                         ids_ptr,
                                         wts_ptr,
                                         seq_len,
@@ -752,7 +740,7 @@ impl QwenModel {
                         )?;
                         sess.moe_topk_softmax(
                             scores_ptr,
-                            moe_ones_buf.as_ref().unwrap().ptr(),
+                            None,
                             ids_ptr,
                             wts_ptr,
                             seq_len,

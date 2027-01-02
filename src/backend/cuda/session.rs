@@ -183,6 +183,14 @@ impl<'a> CudaSession<'a> {
         }
         self.invalidate_xq8_if(dst);
         let bytes = src.len() * 4;
+        if !self.capturing {
+            unsafe {
+                return check_cu(
+                    (self.cu.fns.cuMemcpyHtoD_v2)(dst, src.as_ptr() as *const c_void, bytes),
+                    "cuMemcpyHtoD_v2(f32)",
+                );
+            }
+        }
         unsafe {
             check_cu(
                 (self.cu.fns.cuMemcpyHtoDAsync_v2)(
@@ -1442,10 +1450,11 @@ impl<'a> CudaSession<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn moe_topk_softmax(
         &self,
         scores_ptr: CUdeviceptr,
-        per_expert_scale_ptr: CUdeviceptr,
+        per_expert_scale_ptr: Option<CUdeviceptr>,
         out_ids_ptr: CUdeviceptr,
         out_wts_ptr: CUdeviceptr,
         seq_len: usize,
@@ -1458,7 +1467,7 @@ impl<'a> CudaSession<'a> {
             )));
         }
         let mut sa = scores_ptr;
-        let mut pes_a = per_expert_scale_ptr;
+        let mut pes_a = per_expert_scale_ptr.unwrap_or(0);
         let mut ia = out_ids_ptr;
         let mut wa = out_wts_ptr;
         let mut sl_u = seq_len as u32;
