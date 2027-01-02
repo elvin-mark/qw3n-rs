@@ -585,7 +585,7 @@ impl QwenConfig {
             "qwen3moe" => QwenArch::Qwen3Moe,
             "qwen35" => QwenArch::Qwen3_5,
             "qwen35moe" | "qwen3next" => QwenArch::Qwen3_5Moe,
-            "qwen4" | "qwen4moe" | "qwen4_exp" => QwenArch::Qwen4Exp,
+            "qwen4" | "qwen4moe" | "qwen4_exp" | "qwen4exp" => QwenArch::Qwen4Exp,
             other => {
                 return Err(Error::Config(format!(
                     "unsupported GGUF architecture '{other}'"
@@ -641,21 +641,118 @@ impl QwenConfig {
             .get_meta("tokenizer.ggml.bos_token_id")
             .and_then(|v| v.as_usize())
             .map(|v| v as u32);
-        let eos_token_id = gguf
-            .get_meta("tokenizer.ggml.eos_token_id")
+        let ple_eos_token_id = gguf
+            .get_meta(&format!("{p}.ple.eos_token_id"))
             .and_then(|v| v.as_usize())
-            .unwrap_or(151645) as u32;
+            .map(|v| v as u32);
+        let eos_token_id = ple_eos_token_id.unwrap_or_else(|| {
+            gguf.get_meta("tokenizer.ggml.eos_token_id")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(151645) as u32
+        });
         let pad_token_id = gguf
             .get_meta("tokenizer.ggml.padding_token_id")
             .and_then(|v| v.as_usize())
             .unwrap_or(eos_token_id as usize) as u32;
+        let image_token_id = gguf
+            .get_meta(&format!("{p}.ple.image_token_id"))
+            .and_then(|v| v.as_usize())
+            .map(|v| v as u32)
+            .unwrap_or(248056);
 
+        let mrope_section = gguf
+            .get_meta(&format!("{p}.rope.dimension_sections"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() >= 3 {
+                    Some([
+                        arr[0].as_usize()?,
+                        arr[1].as_usize()?,
+                        arr[2].as_usize()?,
+                    ])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or([11, 11, 10]);
+
+        // Qwen4 Hyper-Connections
+        let has_hc_tensors = gguf.contains("blk.0.hc_attn_norm.weight")
+            || gguf.contains("output_hc_norm.weight");
+        let hc_count = gguf
+            .get_meta(&format!("{p}.hyper_connection.count"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or_else(|| if arch == QwenArch::Qwen4Exp || has_hc_tensors { 4 } else { 1 });
+        let hc_lowrank = meta_usize("hyper_connection.low_rank", 320);
+
+        // Qwen4 Sparse Attention (QSA) Indexer
+        let indexer_n_heads = meta_usize("attention.indexer.head_count", 0);
+        let indexer_head_dim = meta_usize("attention.indexer.key_length", 0);
+        let indexer_budget = meta_usize("attention.indexer.top_k", 0);
+        let indexer_kv_heads = if indexer_n_heads > 0 { 1 } else { 0 };
+        let indexer_compress_ratio = gguf
+            .get_meta(&format!("{p}.attention.compress_ratios"))
+            .and_then(|v| match v.as_array() {
+                Some(arr) => arr.iter().filter_map(|e| e.as_usize()).find(|&r| r > 0),
+                None => v.as_usize(),
+            })
+            .or_else(|| {
+                gguf.get_meta(&format!("{p}.attention.indexer.kpool"))
+                    .and_then(|v| v.as_usize())
+            })
+            .unwrap_or(0);
+        let has_qsa = indexer_n_heads > 0 && indexer_head_dim > 0 && indexer_budget > 0;
+
+        // Qwen4 Per-Layer N-Gram Embedding (PLE)
+        // llama.cpp stores 0-based layer indices in `{p}.ple.layers`, while QwenConfig uses 1-based `ple_layer_ids`.
+        let mut ple_layer_ids: Vec<usize> = gguf
+            .get_meta(&format!("{p}.ple.layers"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.as_usize().map(|il| il + 1))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ple_layer_ids.sort_unstable();
+        ple_layer_ids.dedup();
+        let ngram_size = meta_usize("ple.ngram_size", 3);
+        let heads_per_ngram = meta_usize("ple.heads_per_ngram", 8);
+        let ple_conv_kernel_size = meta_usize("ple.conv_kernel", 4);
+        let ngram_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+        let ple_embed_dim = gguf
+            .get_meta(&format!("{p}.embedding_length_per_layer_input"))
+            .and_then(|v| v.as_usize())
+            .filter(|&d| d > 0 && ngram_heads > 0)
+            .map(|head_dim| head_dim * ngram_heads)
+            .unwrap_or(hidden_size);
+
+        let recurrent_meta: Option<Vec<bool>> = gguf
+            .get_meta(&format!("{p}.attention.recurrent_layers"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(|e| e.as_bool().unwrap_or(false)).collect());
+        let full_attn_interval = gguf
+            .get_meta(&format!("{p}.full_attention_interval"))
+            .and_then(|v| v.as_usize())
+            .filter(|&n| n > 0);
         let layer_types: Vec<LayerType> = (0..num_hidden_layers)
             .map(|i| {
-                if gguf.contains(&format!("blk.{i}.ssm_out.weight"))
+                let is_linear = gguf.contains(&format!("blk.{i}.ssm_out.weight"))
                     || gguf.contains(&format!("blk.{i}.ssm_conv1d.weight"))
-                {
+                    || gguf.contains(&format!("blk.{i}.attn_qkv_gate.weight"))
+                    || recurrent_meta
+                        .as_ref()
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or_else(|| {
+                            full_attn_interval.is_some_and(|interval| !(i + 1).is_multiple_of(interval))
+                        });
+                if is_linear {
                     LayerType::LinearAttention
+                } else if (arch == QwenArch::Qwen4Exp && has_qsa)
+                    || gguf.contains(&format!("blk.{i}.indexer.q_proj.weight"))
+                    || gguf.contains(&format!("blk.{i}.indexer.proj.weight"))
+                {
+                    LayerType::IndexedAttention
                 } else {
                     LayerType::FullAttention
                 }
@@ -686,9 +783,9 @@ impl QwenConfig {
             tie_word_embeddings,
             rope_theta,
             partial_rotary_factor,
-            mrope_section: [11, 11, 10],
+            mrope_section,
             vision_config: None,
-            image_token_id: 248056,
+            image_token_id,
             video_token_id: 248057,
             vision_start_token_id: 248053,
             vision_end_token_id: 248054,
@@ -713,18 +810,18 @@ impl QwenConfig {
             norm_topk_prob: true,
             decoder_sparse_step: 1,
             mlp_only_layers: Vec::new(),
-            hc_count: 1,
-            hc_lowrank: 320,
-            indexer_n_heads: 0,
-            indexer_kv_heads: 0,
-            indexer_head_dim: 0,
-            indexer_budget: 0,
-            indexer_compress_ratio: 0,
-            ple_layer_ids: Vec::new(),
-            ple_embed_dim: hidden_size,
-            ple_conv_kernel_size: 4,
-            ngram_size: 3,
-            heads_per_ngram: 8,
+            hc_count,
+            hc_lowrank,
+            indexer_n_heads,
+            indexer_kv_heads,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
+            ple_layer_ids,
+            ple_embed_dim,
+            ple_conv_kernel_size,
+            ngram_size,
+            heads_per_ngram,
             ngram_vocab_size_base: 20_000_000,
             make_ngram_vocab_size_divisible_by: 128,
             seed: 1234,

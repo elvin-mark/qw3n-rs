@@ -49,9 +49,18 @@ impl GpuVec {
     }
 }
 
+/// Qwen4 QSA indexer projection: packed `index_qk_proj` (SafeTensors) or separate `q_proj` + `k_proj` (GGUF).
+pub enum QsaIndexerProj {
+    Packed(WeightMatrix),
+    Separate {
+        q_proj: WeightMatrix,
+        k_proj: WeightMatrix,
+    },
+}
+
 /// Qwen4 QSA block-pooled token indexer.
 pub struct QsaIndexerLayer {
-    pub index_qk_proj: WeightMatrix,
+    pub proj: QsaIndexerProj,
     pub q_layernorm: Vec<f32>, // already +1 shifted
     pub k_layernorm: Vec<f32>, // already +1 shifted
 }
@@ -129,6 +138,7 @@ pub struct HyperConnectionLayer {
 /// Qwen4 Per-Layer N-Gram Embedding (PLE).
 pub struct PleLayer {
     pub ngram_embedding: EmbeddingTable, // [padded_vocab_size, head_dim_per_ngram]
+    pub embedding_scale: f32,            // optional per-tensor scale (1.0 for standard/quantized tables)
     pub layer_multipliers: Vec<i64>,     // [ngram_size]
     pub head_vocab_sizes: Vec<i64>,      // [ngram_heads]
     pub head_offsets: Vec<i64>,          // [ngram_heads]

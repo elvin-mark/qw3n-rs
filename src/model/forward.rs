@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::model::cache::{CpuKvData, LayerCache, QwenCache};
 use crate::model::{
     DenseMlpLayer, ExpertGateUp, FeedForward, FullAttnLayer, HyperConnectionLayer,
-    LinearAttnLayer, MoeMlpLayer, PleLayer, QsaIndexerLayer, QwenModel, TokenMixer,
+    LinearAttnLayer, MoeMlpLayer, PleLayer, QsaIndexerLayer, QsaIndexerProj, QwenModel, TokenMixer,
 };
 
 #[inline]
@@ -639,7 +639,12 @@ impl QwenModel {
         }
 
         // Lookup [seq_len * ngram_heads, head_dim_per_ngram] -> [seq_len, ple_embed_dim]
-        let embeddings = ple.ngram_embedding.lookup(&ngram_ids_u32);
+        let mut embeddings = ple.ngram_embedding.lookup(&ngram_ids_u32);
+        if ple.embedding_scale != 1.0 {
+            for v in &mut embeddings {
+                *v *= ple.embedding_scale;
+            }
+        }
         debug_assert_eq!(embeddings.len(), seq_len * ngram_heads * head_dim_per_ngram);
 
         // key_proj + norm_key, value_proj, norm_query
@@ -1034,17 +1039,27 @@ impl QwenModel {
         let inv_freq = &self.inv_freq.host;
 
         // 1. Project index Q and raw K
-        let qk = self.backend.linear(x, &idx.index_qk_proj, None, seq_len);
-        let q_stride = n_heads * hd;
-        let total_stride = (n_heads + 1) * hd;
+        let (mut q, new_raw_k) = match &idx.proj {
+            QsaIndexerProj::Packed(index_qk_proj) => {
+                let qk = self.backend.linear(x, index_qk_proj, None, seq_len);
+                let q_stride = n_heads * hd;
+                let total_stride = (n_heads + 1) * hd;
 
-        let mut q = vec![0.0f32; seq_len * q_stride];
-        let mut new_raw_k = vec![0.0f32; seq_len * hd];
-        for t in 0..seq_len {
-            let row = &qk[t * total_stride..(t + 1) * total_stride];
-            q[t * q_stride..(t + 1) * q_stride].copy_from_slice(&row[..q_stride]);
-            new_raw_k[t * hd..(t + 1) * hd].copy_from_slice(&row[q_stride..total_stride]);
-        }
+                let mut q = vec![0.0f32; seq_len * q_stride];
+                let mut new_raw_k = vec![0.0f32; seq_len * hd];
+                for t in 0..seq_len {
+                    let row = &qk[t * total_stride..(t + 1) * total_stride];
+                    q[t * q_stride..(t + 1) * q_stride].copy_from_slice(&row[..q_stride]);
+                    new_raw_k[t * hd..(t + 1) * hd].copy_from_slice(&row[q_stride..total_stride]);
+                }
+                (q, new_raw_k)
+            }
+            QsaIndexerProj::Separate { q_proj, k_proj } => {
+                let q = self.backend.linear(x, q_proj, None, seq_len);
+                let new_raw_k = self.backend.linear(x, k_proj, None, seq_len);
+                (q, new_raw_k)
+            }
+        };
 
         // 2. Q norm + partial 3D mRoPE
         q = self

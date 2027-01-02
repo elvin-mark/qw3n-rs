@@ -10,8 +10,8 @@ use crate::model::mtp::QwenMtpDrafter;
 use crate::model::vision::QwenVisionModel;
 use crate::model::{
     DecoderLayer, DenseMlpLayer, ExpertGateUp, FeedForward, FullAttnLayer, GpuVec,
-    HyperConnectionLayer, LinearAttnLayer, MoeMlpLayer, PleLayer, QsaIndexerLayer, QwenModel,
-    TokenMixer,
+    HyperConnectionLayer, LinearAttnLayer, MoeMlpLayer, PleLayer, QsaIndexerLayer, QsaIndexerProj,
+    QwenModel, TokenMixer,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -283,6 +283,7 @@ fn load_st_ple(
 
     Ok(PleLayer {
         ngram_embedding,
+        embedding_scale: 1.0,
         layer_multipliers,
         head_vocab_sizes,
         head_offsets,
@@ -536,11 +537,11 @@ fn load_from_safetensors(
                 let indexer = if lt == LayerType::IndexedAttention && cfg.has_qsa() {
                     let ip = format!("{ap}.indexer");
                     Some(QsaIndexerLayer {
-                        index_qk_proj: load_st_matrix(
+                        proj: QsaIndexerProj::Packed(load_st_matrix(
                             st,
                             &format!("{ip}.index_qk_proj.weight"),
                             &backend,
-                        )?,
+                        )?),
                         q_layernorm: load_st_norm(st, &format!("{ip}.q_layernorm.weight"), true)?,
                         k_layernorm: load_st_norm(st, &format!("{ip}.k_layernorm.weight"), true)?,
                     })
@@ -666,7 +667,7 @@ fn load_from_safetensors(
 }
 
 // ============================================================================
-// GGUF Loader (Quantized Qwen2.5, Qwen3, Qwen3-MoE)
+// GGUF Loader (Quantized Qwen2.5, Qwen3, Qwen3-MoE, Qwen3.5, Qwen4)
 // ============================================================================
 
 fn load_gguf_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
@@ -687,6 +688,184 @@ fn load_gguf_matrix(gguf: &GgufFile, name: &str, backend: &Backend) -> Result<We
     } else {
         WeightMatrix::from_shared_quantized(out_f, in_f, info.ggml_type, shared, backend)
     }
+}
+
+/// Split a merged 2D GGML tensor `[in_f, rows_a + rows_b]` along its row dimension into two
+/// zero-copy `WeightMatrix` slices `[rows_a, in_f]` and `[rows_b, in_f]`.
+fn load_gguf_matrix_split_rows(
+    gguf: &GgufFile,
+    name: &str,
+    rows_a: usize,
+    rows_b: usize,
+    backend: &Backend,
+) -> Result<(WeightMatrix, WeightMatrix)> {
+    let (info, shared) = gguf.tensor_shared(name)?;
+    let in_f = *info
+        .dims
+        .first()
+        .ok_or_else(|| Error::Gguf(format!("empty dims for GGUF matrix '{name}'")))?;
+    let out_f = info.dims.get(1).copied().unwrap_or(1);
+    if out_f != rows_a + rows_b {
+        return Err(Error::Gguf(format!(
+            "merged GGUF matrix '{name}' has {out_f} rows, expected {rows_a} + {rows_b} = {}",
+            rows_a + rows_b
+        )));
+    }
+    if info.ggml_type == GgmlType::F32 {
+        let data = load_gguf_f32(gguf, name)?;
+        let split = rows_a * in_f;
+        let a = WeightMatrix::new(rows_a, in_f, data[..split].to_vec(), backend)?;
+        let b = WeightMatrix::new(rows_b, in_f, data[split..].to_vec(), backend)?;
+        Ok((a, b))
+    } else {
+        let row_bytes = info.ggml_type.row_bytes(in_f);
+        let bytes_a = rows_a * row_bytes;
+        let bytes_total = (rows_a + rows_b) * row_bytes;
+        let shared_a = shared.slice(0..bytes_a);
+        let shared_b = shared.slice(bytes_a..bytes_total);
+        let a = WeightMatrix::from_shared_quantized(rows_a, in_f, info.ggml_type, shared_a, backend)?;
+        let b = WeightMatrix::from_shared_quantized(rows_b, in_f, info.ggml_type, shared_b, backend)?;
+        Ok((a, b))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_gguf_hc(
+    gguf: &GgufFile,
+    norm_name: &str,
+    up_name: &str,
+    down_inject_name: Option<&str>,
+    down_name: &str,
+    inject_name: Option<&str>,
+    hc_lowrank: usize,
+    hc_count: usize,
+    backend: &Backend,
+) -> Result<HyperConnectionLayer> {
+    // llama.cpp GGUF converter already folds `(1 + w)` into HC RMSNorm weights.
+    let hc_norm = load_gguf_f32(gguf, norm_name)?;
+    let input_mix_weight_up = load_gguf_matrix(gguf, up_name, backend)?;
+    let (input_mix_weight_down, block_inject_weight) =
+        if let Some(di_name) = down_inject_name.filter(|n| gguf.contains(n)) {
+            let (down, inject) =
+                load_gguf_matrix_split_rows(gguf, di_name, hc_lowrank, hc_count, backend)?;
+            (down, Some(inject))
+        } else {
+            let down = load_gguf_matrix(gguf, down_name, backend)?;
+            let inject = if let Some(inj_name) = inject_name {
+                Some(load_gguf_matrix(gguf, inj_name, backend)?)
+            } else {
+                None
+            };
+            (down, inject)
+        };
+    Ok(HyperConnectionLayer {
+        hc_norm,
+        input_mix_weight_down,
+        input_mix_weight_up,
+        block_inject_weight,
+    })
+}
+
+fn load_gguf_ple(
+    gguf: &GgufFile,
+    lp: &str,
+    cfg: &QwenConfig,
+    ple_layer_index: usize,
+    backend: &Backend,
+) -> Result<PleLayer> {
+    let arch_prefix = gguf
+        .get_meta("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("qwen4exp");
+    let ngram_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+
+    let layer_multipliers: Vec<i64> = gguf
+        .get_meta(&format!("{arch_prefix}.ple.layer_multipliers"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_u64().map(|x| x as i64))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| v.len() >= cfg.ngram_size)
+        .unwrap_or_else(|| {
+            build_ple_layer_multipliers(cfg.vocab_size, cfg.ngram_size, ple_layer_index, cfg.seed)
+        });
+
+    let meta_vocab_sizes: Option<Vec<i64>> = gguf
+        .get_meta(&format!("{arch_prefix}.ple.head_vocab_sizes"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_u64().map(|x| x as i64))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| v.len() >= ngram_heads);
+    let meta_head_offsets: Option<Vec<i64>> = gguf
+        .get_meta(&format!("{arch_prefix}.ple.head_offsets"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_u64().map(|x| x as i64))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| v.len() >= ngram_heads);
+
+    let (head_vocab_sizes, head_offsets) = match (meta_vocab_sizes, meta_head_offsets) {
+        (Some(vs), Some(offs)) => (vs, offs),
+        _ => {
+            let mut vs = Vec::with_capacity(ngram_heads);
+            let mut offs = Vec::with_capacity(ngram_heads);
+            let mut total_vocab = 0usize;
+            for h in 0..ngram_heads {
+                let global_h = ple_layer_index * ngram_heads + h;
+                let sz = find_nth_prime_after(cfg.ngram_vocab_size_base - 1, global_h + 1);
+                vs.push(sz as i64);
+                offs.push(total_vocab as i64);
+                total_vocab += sz;
+            }
+            (vs, offs)
+        }
+    };
+
+    // Keep the massive PLE n-gram table zero-copy CPU mmap (even for F32/BF16/F16/Q8_0/IQ4_NL).
+    let (ple_info, ple_shared) = gguf.tensor_shared("per_layer_token_embd.weight")?;
+    let ple_head_dim = *ple_info
+        .dims
+        .first()
+        .ok_or_else(|| Error::Gguf("empty dims for 'per_layer_token_embd.weight'".into()))?;
+    let ple_rows = ple_info.dims.get(1).copied().unwrap_or(1);
+    let ngram_embedding =
+        EmbeddingTable::from_quantized(ple_shared, ple_info.ggml_type, ple_rows, ple_head_dim);
+    let embedding_scale = if gguf.contains("per_layer_token_embd.scale") {
+        load_gguf_f32(gguf, "per_layer_token_embd.scale")?
+            .first()
+            .copied()
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+
+    let key_proj = load_gguf_matrix(gguf, &format!("{lp}.ple_key.weight"), backend)?;
+    let value_proj = load_gguf_matrix(gguf, &format!("{lp}.ple_value.weight"), backend)?;
+    let norm_key = load_gguf_f32(gguf, &format!("{lp}.ple_norm_key.weight"))?;
+    let norm_query = load_gguf_f32(gguf, &format!("{lp}.ple_norm_query.weight"))?;
+    let norm_conv = load_gguf_f32(gguf, &format!("{lp}.ple_norm_conv.weight"))?;
+    let conv1d_weight = load_gguf_f32(gguf, &format!("{lp}.ple_conv1d.weight"))?;
+
+    Ok(PleLayer {
+        ngram_embedding,
+        embedding_scale,
+        layer_multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        key_proj,
+        value_proj,
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv1d_weight,
+    })
 }
 
 fn load_gguf_3d_slices(gguf: &GgufFile, name: &str, backend: &Backend) -> Result<Vec<WeightMatrix>> {
@@ -731,30 +910,85 @@ fn load_from_gguf(
     let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
     for l in 0..cfg.num_hidden_layers {
         let lp = format!("blk.{l}");
-        let input_layernorm = Some(GpuVec::new(
-            load_gguf_f32(gguf, &format!("{lp}.attn_norm.weight"))?,
-            &backend,
-        )?);
-        let post_norm_name = if gguf.contains(&format!("{lp}.ffn_norm.weight")) {
-            format!("{lp}.ffn_norm.weight")
-        } else {
-            format!("{lp}.post_attention_norm.weight")
-        };
-        let post_attention_layernorm = Some(GpuVec::new(
-            load_gguf_f32(gguf, &post_norm_name)?,
-            &backend,
-        )?);
+        let lt = cfg.layer_types[l];
 
-        let mixer = match cfg.layer_types[l] {
+        let (input_layernorm, post_attention_layernorm, attn_hc, mlp_hc) =
+            if cfg.has_hyper_connections() || gguf.contains(&format!("{lp}.hc_attn_norm.weight")) {
+                let attn_hc = load_gguf_hc(
+                    gguf,
+                    &format!("{lp}.hc_attn_norm.weight"),
+                    &format!("{lp}.hc_attn_up.weight"),
+                    Some(&format!("{lp}.hc_attn_down_inject.weight")),
+                    &format!("{lp}.hc_attn_down.weight"),
+                    Some(&format!("{lp}.hc_attn_inject.weight")),
+                    cfg.hc_lowrank,
+                    cfg.hc_count,
+                    &backend,
+                )?;
+                let mlp_hc = load_gguf_hc(
+                    gguf,
+                    &format!("{lp}.hc_ffn_norm.weight"),
+                    &format!("{lp}.hc_ffn_up.weight"),
+                    Some(&format!("{lp}.hc_ffn_down_inject.weight")),
+                    &format!("{lp}.hc_ffn_down.weight"),
+                    Some(&format!("{lp}.hc_ffn_inject.weight")),
+                    cfg.hc_lowrank,
+                    cfg.hc_count,
+                    &backend,
+                )?;
+                (None, None, Some(attn_hc), Some(mlp_hc))
+            } else {
+                let input_layernorm = Some(GpuVec::new(
+                    load_gguf_f32(gguf, &format!("{lp}.attn_norm.weight"))?,
+                    &backend,
+                )?);
+                let post_norm_name = if gguf.contains(&format!("{lp}.ffn_norm.weight")) {
+                    format!("{lp}.ffn_norm.weight")
+                } else {
+                    format!("{lp}.post_attention_norm.weight")
+                };
+                let post_attention_layernorm = Some(GpuVec::new(
+                    load_gguf_f32(gguf, &post_norm_name)?,
+                    &backend,
+                )?);
+                (input_layernorm, post_attention_layernorm, None, None)
+            };
+
+        let ple = if let Some(ple_idx) = cfg.ple_layer_index(l) {
+            Some(load_gguf_ple(gguf, &lp, &cfg, ple_idx, &backend)?)
+        } else {
+            None
+        };
+
+        let mixer = match lt {
             LayerType::LinearAttention => {
-                let in_proj_qkv =
-                    load_gguf_matrix(gguf, &format!("{lp}.attn_qkv.weight"), &backend)?;
-                let in_proj_z =
-                    load_gguf_matrix(gguf, &format!("{lp}.attn_gate.weight"), &backend)?;
-                let in_proj_b =
-                    load_gguf_matrix(gguf, &format!("{lp}.ssm_beta.weight"), &backend)?;
-                let in_proj_a =
-                    load_gguf_matrix(gguf, &format!("{lp}.ssm_alpha.weight"), &backend)?;
+                let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+                let value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                let conv_dim = 2 * key_dim + value_dim;
+                let qkv_gate_name = format!("{lp}.attn_qkv_gate.weight");
+                let (in_proj_qkv, in_proj_z) = if gguf.contains(&qkv_gate_name) {
+                    load_gguf_matrix_split_rows(gguf, &qkv_gate_name, conv_dim, value_dim, &backend)?
+                } else {
+                    (
+                        load_gguf_matrix(gguf, &format!("{lp}.attn_qkv.weight"), &backend)?,
+                        load_gguf_matrix(gguf, &format!("{lp}.attn_gate.weight"), &backend)?,
+                    )
+                };
+                let ba_name = format!("{lp}.ssm_beta_alpha.weight");
+                let (in_proj_b, in_proj_a) = if gguf.contains(&ba_name) {
+                    load_gguf_matrix_split_rows(
+                        gguf,
+                        &ba_name,
+                        cfg.linear_num_value_heads,
+                        cfg.linear_num_value_heads,
+                        &backend,
+                    )?
+                } else {
+                    (
+                        load_gguf_matrix(gguf, &format!("{lp}.ssm_beta.weight"), &backend)?,
+                        load_gguf_matrix(gguf, &format!("{lp}.ssm_alpha.weight"), &backend)?,
+                    )
+                };
                 let conv1d_weight = load_gguf_f32(gguf, &format!("{lp}.ssm_conv1d.weight"))?;
                 let dt_bias = load_gguf_f32(gguf, &format!("{lp}.ssm_dt.bias"))?;
                 // llama.cpp convert_hf_to_gguf.py stores `ssm_a = -exp(A_log)`; recover `A_log`.
@@ -826,6 +1060,27 @@ fn load_from_gguf(
                     None
                 };
 
+                let indexer = if lt == LayerType::IndexedAttention && cfg.has_qsa() {
+                    let q_proj_name = format!("{lp}.indexer.q_proj.weight");
+                    let k_proj_name = format!("{lp}.indexer.k_proj.weight");
+                    let packed_name = format!("{lp}.indexer.proj.weight");
+                    let proj = if gguf.contains(&q_proj_name) && gguf.contains(&k_proj_name) {
+                        QsaIndexerProj::Separate {
+                            q_proj: load_gguf_matrix(gguf, &q_proj_name, &backend)?,
+                            k_proj: load_gguf_matrix(gguf, &k_proj_name, &backend)?,
+                        }
+                    } else {
+                        QsaIndexerProj::Packed(load_gguf_matrix(gguf, &packed_name, &backend)?)
+                    };
+                    Some(QsaIndexerLayer {
+                        proj,
+                        q_layernorm: load_gguf_f32(gguf, &format!("{lp}.indexer.q_norm.weight"))?,
+                        k_layernorm: load_gguf_f32(gguf, &format!("{lp}.indexer.k_norm.weight"))?,
+                    })
+                } else {
+                    None
+                };
+
                 TokenMixer::FullAttn(FullAttnLayer {
                     q_proj,
                     k_proj,
@@ -836,7 +1091,7 @@ fn load_from_gguf(
                     v_bias,
                     q_norm,
                     k_norm,
-                    indexer: None,
+                    indexer,
                 })
             }
         };
@@ -931,9 +1186,9 @@ fn load_from_gguf(
         layers.push(DecoderLayer {
             input_layernorm,
             post_attention_layernorm,
-            attn_hc: None,
-            mlp_hc: None,
-            ple: None,
+            attn_hc,
+            mlp_hc,
+            ple,
             mixer,
             ffn,
         });
@@ -944,10 +1199,29 @@ fn load_from_gguf(
         );
     }
 
-    let final_norm = Some(GpuVec::new(
-        load_gguf_f32(gguf, "output_norm.weight")?,
-        &backend,
-    )?);
+    let (final_norm, final_hc_mixer) =
+        if cfg.has_hyper_connections() || gguf.contains("output_hc_norm.weight") {
+            let mixer = load_gguf_hc(
+                gguf,
+                "output_hc_norm.weight",
+                "output_hc_up.weight",
+                None,
+                "output_hc_down.weight",
+                None,
+                cfg.hc_lowrank,
+                cfg.hc_count,
+                &backend,
+            )?;
+            (None, Some(mixer))
+        } else {
+            (
+                Some(GpuVec::new(
+                    load_gguf_f32(gguf, "output_norm.weight")?,
+                    &backend,
+                )?),
+                None,
+            )
+        };
     let lm_head = if gguf.contains("output.weight") {
         load_gguf_matrix(gguf, "output.weight", &backend)?
     } else {
@@ -961,7 +1235,7 @@ fn load_from_gguf(
         embed_tokens,
         layers,
         final_norm,
-        final_hc_mixer: None,
+        final_hc_mixer,
         lm_head,
         inv_freq,
         vision: None,
@@ -1223,5 +1497,302 @@ impl QwenModel {
                 path.display()
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DevicePreference;
+    use crate::model::cache::KvCacheType;
+    use crate::model::config::QwenArch;
+
+    fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        push_gguf_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        push_gguf_str(buf, v);
+    }
+
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        push_gguf_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        push_gguf_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_kv_u32_arr(buf: &mut Vec<u8>, k: &str, vals: &[u32]) {
+        push_gguf_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn push_kv_u64_arr(buf: &mut Vec<u8>, k: &str, vals: &[u64]) {
+        push_gguf_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&10u32.to_le_bytes()); // UINT64
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn qwen4exp_gguf_loads_and_runs_forward_pass() {
+        // Minimal 2-layer qwen4exp GGUF matching upstream llama.cpp schema:
+        // - Layer 0: Gated DeltaNet (merged attn_qkv_gate + ssm_beta_alpha) + PLE (CPU mmap) + merged HC
+        // - Layer 1: QSA IndexedAttention (separate indexer.q_proj + k_proj) + split HC
+        // - Final HC mixer (no output_norm) + MoE with shared expert
+        let vocab = 16usize;
+        let hidden = 8usize;
+        let hc = 2usize;
+        let hc_dim = hc * hidden;
+        let hc_lr = 4usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 4usize;
+        let idx_heads = 2usize;
+        let idx_hd = 4usize;
+        let idx_budget = 4usize;
+        let idx_ratio = 2usize;
+        let ssm_k_heads = 1usize;
+        let ssm_v_heads = 2usize;
+        let ssm_state = 4usize;
+        let ssm_conv_k = 3usize;
+        let key_dim = ssm_k_heads * ssm_state;
+        let val_dim = ssm_v_heads * ssm_state;
+        let conv_dim = 2 * key_dim + val_dim;
+        let n_experts = 2usize;
+        let top_k = 1usize;
+        let moe_inter = 4usize;
+        let shexp_inter = 4usize;
+        let ngram_size = 3usize;
+        let heads_per_ngram = 2usize;
+        let ple_n_heads = (ngram_size - 1) * heads_per_ngram; // 4
+        let ple_head_dim = 2usize; // ple_embed_dim = 4 * 2 = 8 == hidden
+        let ple_conv_k = 2usize;
+        let ple_head_vocab_sizes: [u64; 4] = [7, 11, 13, 17];
+        let ple_head_offsets: [u64; 4] = [0, 7, 18, 31];
+        let ple_rows = 48usize;
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        macro_rules! add_kv {
+            ($f:ident, $k:expr, $v:expr) => {{
+                $f(&mut kv_buf, $k, $v);
+                kv_count += 1;
+            }};
+        }
+
+        add_kv!(push_kv_str, "general.architecture", "qwen4exp");
+        add_kv!(push_kv_u32, "qwen4exp.vocab_size", vocab as u32);
+        add_kv!(push_kv_u32, "qwen4exp.embedding_length", hidden as u32);
+        add_kv!(push_kv_u32, "qwen4exp.block_count", 2);
+        add_kv!(push_kv_u32, "qwen4exp.attention.head_count", n_heads as u32);
+        add_kv!(push_kv_u32, "qwen4exp.attention.head_count_kv", n_kv_heads as u32);
+        add_kv!(push_kv_u32, "qwen4exp.attention.key_length", head_dim as u32);
+        add_kv!(push_kv_u32, "qwen4exp.feed_forward_length", 16);
+        add_kv!(push_kv_u32, "qwen4exp.context_length", 64);
+        add_kv!(push_kv_f32, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+        add_kv!(push_kv_f32, "qwen4exp.rope.freq_base", 10_000.0);
+        add_kv!(push_kv_u32, "qwen4exp.rope.dimension_count", head_dim as u32);
+        add_kv!(push_kv_u32_arr, "qwen4exp.rope.dimension_sections", &[1, 1, 0, 0]);
+        add_kv!(push_kv_u32, "qwen4exp.ssm.conv_kernel", ssm_conv_k as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ssm.state_size", ssm_state as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ssm.group_count", ssm_k_heads as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ssm.time_step_rank", ssm_v_heads as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ssm.inner_size", val_dim as u32);
+        add_kv!(push_kv_u32, "qwen4exp.expert_count", n_experts as u32);
+        add_kv!(push_kv_u32, "qwen4exp.expert_used_count", top_k as u32);
+        add_kv!(push_kv_u32, "qwen4exp.expert_feed_forward_length", moe_inter as u32);
+        add_kv!(push_kv_u32, "qwen4exp.expert_shared_feed_forward_length", shexp_inter as u32);
+        add_kv!(push_kv_u32, "qwen4exp.hyper_connection.count", hc as u32);
+        add_kv!(push_kv_u32, "qwen4exp.hyper_connection.low_rank", hc_lr as u32);
+        add_kv!(push_kv_u32, "qwen4exp.attention.indexer.head_count", idx_heads as u32);
+        add_kv!(push_kv_u32, "qwen4exp.attention.indexer.key_length", idx_hd as u32);
+        add_kv!(push_kv_u32, "qwen4exp.attention.indexer.top_k", idx_budget as u32);
+        add_kv!(push_kv_u32_arr, "qwen4exp.attention.compress_ratios", &[0, idx_ratio as u32]);
+        add_kv!(push_kv_u32_arr, "qwen4exp.ple.layers", &[0]);
+        add_kv!(push_kv_u32, "qwen4exp.ple.ngram_size", ngram_size as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ple.heads_per_ngram", heads_per_ngram as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ple.conv_kernel", ple_conv_k as u32);
+        add_kv!(push_kv_u32, "qwen4exp.ple.eos_token_id", 1);
+        add_kv!(push_kv_u32, "qwen4exp.embedding_length_per_layer_input", ple_head_dim as u32);
+        add_kv!(push_kv_u64_arr, "qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
+        add_kv!(push_kv_u64_arr, "qwen4exp.ple.head_offsets", &ple_head_offsets);
+        add_kv!(push_kv_u64_arr, "qwen4exp.ple.head_vocab_sizes", &ple_head_vocab_sizes);
+
+        // Collect tensors: (name, dims, f32 data)
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut add_t = |name: &str, dims: &[usize], val: f32| {
+            let n: usize = dims.iter().product();
+            tensors.push((name.to_string(), dims.to_vec(), vec![val; n]));
+        };
+
+        // Global embeddings & final HC mixer
+        add_t("token_embd.weight", &[hidden, vocab], 0.05);
+        add_t("per_layer_token_embd.weight", &[ple_head_dim, ple_rows], 0.02);
+        add_t("output_hc_norm.weight", &[hidden, hc], 1.0);
+        add_t("output_hc_down.weight", &[hc_dim, hc_lr], 0.02);
+        add_t("output_hc_up.weight", &[hc_lr, hc_dim], 0.02);
+
+        // Layer 0: LinearAttention (merged) + PLE + merged HC
+        add_t("blk.0.hc_attn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.0.hc_attn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.0.hc_attn_down_inject.weight", &[hc_dim, hc_lr + hc], 0.02);
+        add_t("blk.0.hc_ffn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.0.hc_ffn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.0.hc_ffn_down_inject.weight", &[hc_dim, hc_lr + hc], 0.02);
+        add_t("blk.0.attn_qkv_gate.weight", &[hidden, conv_dim + val_dim], 0.02);
+        add_t("blk.0.ssm_beta_alpha.weight", &[hidden, ssm_v_heads * 2], 0.02);
+        add_t("blk.0.ssm_conv1d.weight", &[ssm_conv_k, conv_dim], 0.02);
+        add_t("blk.0.ssm_dt.bias", &[ssm_v_heads], 0.0);
+        add_t("blk.0.ssm_a", &[ssm_v_heads], -1.0);
+        add_t("blk.0.ssm_norm.weight", &[ssm_state], 1.0);
+        add_t("blk.0.ssm_out.weight", &[val_dim, hidden], 0.02);
+        add_t("blk.0.ple_key.weight", &[hidden, hc_dim], 0.02);
+        add_t("blk.0.ple_value.weight", &[hidden, hidden], 0.02);
+        add_t("blk.0.ple_norm_key.weight", &[hidden, hc], 1.0);
+        add_t("blk.0.ple_norm_query.weight", &[hidden, hc], 1.0);
+        add_t("blk.0.ple_norm_conv.weight", &[hidden, hc], 1.0);
+        add_t("blk.0.ple_conv1d.weight", &[ple_conv_k, 1, hc_dim], 0.02);
+
+        // Layer 1: QSA IndexedAttention (separate indexer q/k) + split HC
+        add_t("blk.1.hc_attn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.1.hc_attn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.1.hc_attn_down.weight", &[hc_dim, hc_lr], 0.02);
+        add_t("blk.1.hc_attn_inject.weight", &[hc_dim, hc], 0.02);
+        add_t("blk.1.hc_ffn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.1.hc_ffn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.1.hc_ffn_down.weight", &[hc_dim, hc_lr], 0.02);
+        add_t("blk.1.hc_ffn_inject.weight", &[hc_dim, hc], 0.02);
+        add_t("blk.1.attn_q.weight", &[hidden, n_heads * head_dim * 2], 0.02);
+        add_t("blk.1.attn_k.weight", &[hidden, n_kv_heads * head_dim], 0.02);
+        add_t("blk.1.attn_v.weight", &[hidden, n_kv_heads * head_dim], 0.02);
+        add_t("blk.1.attn_output.weight", &[n_heads * head_dim, hidden], 0.02);
+        add_t("blk.1.attn_q_norm.weight", &[head_dim], 1.0);
+        add_t("blk.1.attn_k_norm.weight", &[head_dim], 1.0);
+        add_t("blk.1.indexer.q_proj.weight", &[hidden, idx_heads * idx_hd], 0.02);
+        add_t("blk.1.indexer.k_proj.weight", &[hidden, idx_hd], 0.02);
+        add_t("blk.1.indexer.q_norm.weight", &[idx_hd], 1.0);
+        add_t("blk.1.indexer.k_norm.weight", &[idx_hd], 1.0);
+
+        // MoE + shared expert for both layers
+        for l in 0..2 {
+            add_t(&format!("blk.{l}.ffn_gate_inp.weight"), &[hidden, n_experts], 0.02);
+            add_t(&format!("blk.{l}.ffn_gate_up_exps.weight"), &[hidden, moe_inter * 2, n_experts], 0.02);
+            add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[moe_inter, hidden, n_experts], 0.02);
+            add_t(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), &[hidden], 0.02);
+            add_t(&format!("blk.{l}.ffn_gate_shexp.weight"), &[hidden, shexp_inter], 0.02);
+            add_t(&format!("blk.{l}.ffn_up_shexp.weight"), &[hidden, shexp_inter], 0.02);
+            add_t(&format!("blk.{l}.ffn_down_shexp.weight"), &[shexp_inter, hidden], 0.02);
+        }
+
+        // Serialize GGUF v3
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+        buf.extend_from_slice(&kv_buf);
+
+        let mut data_section = Vec::new();
+        for (name, dims, vals) in &tensors {
+            while data_section.len() % 32 != 0 {
+                data_section.push(0);
+            }
+            let offset = data_section.len() as u64;
+            push_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            for &v in vals {
+                data_section.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&data_section);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "qw3n_qwen4exp_test_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &buf).unwrap();
+
+        let backend = Backend::new(DevicePreference::Cpu).unwrap();
+        let gguf = GgufFile::open(&tmp).unwrap();
+        let cfg = QwenConfig::from_gguf(&gguf).unwrap();
+        assert_eq!(cfg.arch, QwenArch::Qwen4Exp);
+        assert_eq!(cfg.hc_count, hc);
+        assert_eq!(cfg.hc_lowrank, hc_lr);
+        assert_eq!(cfg.ple_layer_ids, vec![1]);
+        assert_eq!(cfg.ple_embed_dim, ple_n_heads * ple_head_dim);
+        assert_eq!(cfg.indexer_n_heads, idx_heads);
+        assert_eq!(cfg.indexer_head_dim, idx_hd);
+        assert_eq!(cfg.indexer_budget, idx_budget);
+        assert_eq!(cfg.indexer_compress_ratio, idx_ratio);
+        assert_eq!(
+            cfg.layer_types,
+            vec![LayerType::LinearAttention, LayerType::IndexedAttention]
+        );
+
+        let model = load_from_gguf(&gguf, cfg, backend, LoadOptions::default()).unwrap();
+        assert!(model.final_norm.is_none());
+        assert!(model.final_hc_mixer.is_some());
+        assert!(model.layers[0].attn_hc.is_some());
+        assert!(model.layers[0].mlp_hc.is_some());
+        assert!(model.layers[1].attn_hc.is_some());
+        assert!(model.layers[1].mlp_hc.is_some());
+
+        // Verify PLE table is zero-copy CPU mmap
+        let ple0 = model.layers[0].ple.as_ref().expect("layer 0 should have PLE");
+        match &ple0.ngram_embedding {
+            EmbeddingTable::Quantized { data, vocab, dim, .. } => {
+                assert!(data.is_mapped(), "PLE n-gram table must be zero-copy mmap");
+                assert_eq!(*vocab, ple_rows);
+                assert_eq!(*dim, ple_head_dim);
+            }
+            EmbeddingTable::F32 { .. } => panic!("PLE n-gram table should stay mmap-backed"),
+        }
+
+        // Verify QSA indexer on layer 1
+        match &model.layers[1].mixer {
+            TokenMixer::FullAttn(attn) => assert!(attn.indexer.is_some()),
+            _ => panic!("layer 1 should be FullAttn with QSA indexer"),
+        }
+
+        // Run a prefill + decode forward pass to verify shapes and math end-to-end
+        let mut cache = model.new_cache(KvCacheType::F32, 32);
+        let logits_prefill = model.forward(&[2, 3, 4], &mut cache, false).unwrap();
+        assert_eq!(logits_prefill.len(), vocab);
+        assert!(logits_prefill.iter().all(|v| v.is_finite()));
+
+        let logits_decode = model.forward(&[5], &mut cache, false).unwrap();
+        assert_eq!(logits_decode.len(), vocab);
+        assert!(logits_decode.iter().all(|v| v.is_finite()));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
