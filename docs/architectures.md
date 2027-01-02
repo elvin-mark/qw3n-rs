@@ -18,10 +18,26 @@ flowchart LR
 |---|---|---|---|---|
 | **Qwen2.5** | `qwen2`, `qwen2_moe` (`qwen2`, `qwen2moe`) | GQA with Q/K/V biases, optional sliding window | Dense SwiGLU or MoE + Shared Expert | Standard RMSNorm, full NeoX RoPE |
 | **Qwen3** | `qwen3`, `qwen3_moe` (`qwen3`, `qwen3moe`) | GQA with per-head **QK-Norm** (no QKV bias) | Dense SwiGLU or Top-K MoE (`norm_topk_prob`) | Standard RMSNorm, full NeoX RoPE (`theta=1e6`) |
-| **Qwen3.5** | `qwen3_5`, `qwen3_5_moe` (`qwen35`, `qwen35moe`, `qwen3next`) | **3:1 Hybrid**: 3× **Gated DeltaNet** (linear/recurrent) + 1× **Gated Full Attention** (per-head sigmoid output gate) | Dense SwiGLU (`9B`) or 256-expert Top-8 MoE + Gated Shared Expert (`35B-A3B`) | Zero-centered RMSNorm (`1 + w`), partial 3D mRoPE (`0.25`, `mrope_section=[11,11,10]`) |
-| **Qwen4** | `qwen4_exp`, `qwen4_moe` (`qwen4`, `qwen4moe`, `qwen4_exp`) | **3:1 Hybrid**: Gated DeltaNet + **QSA Indexed Full Attention** + **4-Stream Hyper-Connections** + **PLE N-Gram Embeddings** | Top-K MoE + Gated Shared Expert | Zero-centered grouped RMSNorm, partial 3D mRoPE |
+| **Qwen3.5 / 3.6** | `qwen3_5`, `qwen3_5_moe` (`qwen35`, `qwen35moe`, `qwen3next`) | **3:1 Hybrid**: 3× **Gated DeltaNet** (linear/recurrent) + 1× **Gated Full Attention** (per-head sigmoid output gate) | Dense SwiGLU (`9B`/`27B`) or 256-expert Top-8 MoE + Gated Shared Expert (`35B-A3B`) | Zero-centered RMSNorm (`1 + w`), partial 3D mRoPE (`0.25`, `mrope_section=[11,11,10]`) |
+| **Qwen3.8 / Qwen4** | `qwen4_exp`, `qwen4_moe` (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_exp`) | **3:1 Hybrid**: Gated DeltaNet (sigmoid output gate) + **QSA Indexed Full Attention** + **4-Stream Hyper-Connections** + **PLE N-Gram Embeddings** | Top-K MoE + Gated Shared Expert | Zero-centered grouped RMSNorm, partial 3D mRoPE |
 
 All 5 architectures are cross-validated against official HuggingFace `transformers` PyTorch checkpoints via `scripts/cross_validate.py` (`cos = 1.000000`, `max_diff <= 1.46e-6`, exact argmax on CPU and GPU).
+
+## Complete Supported Models & Built-in Aliases
+
+Any Hugging Face repo or local `.gguf` / SafeTensors checkpoint matching one of the architectures below works directly via `--model org/repo[:QUANT]` or `--model /path/to/model`.
+
+| Model Family | Supported Models | Built-in Aliases (`--model`) | Format & Fast Path |
+|---|---|---|---|
+| **Qwen2 / Qwen2.5 Dense** (`qwen2`) | Qwen2 / Qwen2.5 (`0.5B`, `1.5B`, `3B`, `7B`, `14B`, `32B`, `72B`), **Qwen2.5-Coder**, **Qwen2.5-Math**, **QwQ-32B** | `qwen2.5-0.5b`, `qwen2.5-3b`, `qwen2.5-7b` | SafeTensors & GGUF |
+| **Qwen2-MoE** (`qwen2_moe` / `qwen2moe`) | Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B | *(pass `org/repo[:QUANT]`)* | SafeTensors & GGUF, `--cpu-moe` / auto VRAM spill |
+| **Qwen3 Dense** (`qwen3`) | Qwen3 (`0.6B`, `1.7B`, `4B`, `8B`, `14B`, `32B` — Base, Instruct, Thinking) | `qwen3-0.6b`, `qwen3-4b`, `qwen3-8b` | SafeTensors & GGUF; single-stream GPU-resident **CUDA / Metal / Vulkan** |
+| **Qwen3-MoE** (`qwen3_moe` / `qwen3moe`) | Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B / 480B-A35B | `qwen3-30b-a3b` | SafeTensors & GGUF; single-stream GPU-resident **CUDA / Metal / Vulkan** + `--cpu-moe` |
+| **Qwen3.5 & Qwen3.6 Dense** (`qwen3_5` / `qwen35`) | Qwen3.5 / Qwen3.6 Dense (`0.8B`, `2B`, `4B`, `9B`, `27B`) | `qwen3.5-9b` | SafeTensors & GGUF |
+| **Qwen3.5, Qwen3.6 & Qwen3-Next MoE** (`qwen3_5_moe`, `qwen3_next` / `qwen35moe`, `qwen3next`) | Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, 122B-A10B, 397B-A17B, Qwen3-Next-80B-A3B | `qwen3.5-35b-a3b` | SafeTensors & GGUF; fused CUDA MoE + `--cpu-moe` / auto VRAM spill |
+| **Qwen3.8 & Qwen4** (`qwen4_exp`, `qwen4_moe` / `qwen4exp`) | **Qwen4-35B-A3B** (e.g. `unsloth/Qwen4-35B-A3B-GGUF` split GGUF), **Qwen3.8-Flash-Next** | `qwen4-35b-a3b` (`qwen4`, `4-35b-a3b`, `qwen4-moe`) | SafeTensors & GGUF; single-stream GPU-resident **CUDA**, zero-copy CPU mmap PLE, auto VRAM spill, embedded `blk.40` MTP |
+| **Multimodal Vision (`--image`, `--mmproj`)** | Qwen3.5-VL, Qwen3.6-VL, Qwen3.8-VL, Qwen4-VL | Auto-attaches companion `mmproj` | Pure-Rust JPEG/PNG/BMP/PPM ViT + 3D mRoPE |
+| **MTP Speculative Decoding (`--mtp K`)** | Qwen3 / Qwen3.5 (`--mtp-model`) & Qwen4 (`blk.40` embedded `nextn`) | `--mtp K` | Lossless `K+1` verification with recurrent DeltaNet/PLE rollback |
 
 ---
 
@@ -114,7 +130,7 @@ Selected layers (`ple_layer_ids`) inject token n-gram context directly into the 
 - Computes EOS-aware right-shifted token n-grams (`ngram_size`, `heads_per_ngram`) hashed with deterministic **SplitMix64** prime-modulus tables (`ngram_vocab_size_base`, `seed`).
 - Looks up embeddings from single or sharded (`ngram_embedding.shard_{i}.weight`) tables, projects `key_proj` / `value_proj`, gates with signed-square-root attention ($\sigma(\text{sign}(g)\sqrt{|g|})$), and applies a **dilated causal depthwise Conv1d + SiLU** before adding to the residual streams.
 
-> **Format note**: Full Qwen4 (Hyper-Connections + QSA + PLE) is implemented and cross-validated for SafeTensors directories. GGUF loading supports Qwen4's DeltaNet + MoE + sub-4-bit quantization backbone and will map Qwen4-specific GGUF HC/QSA/PLE tensor names once finalized upstream in `llama.cpp`.
+> **Format & GPU note**: Full Qwen4 / Qwen3.8 (`qwen4exp`) is supported in both **SafeTensors** and **GGUF** (including multi-shard GGUFs like `unsloth/Qwen4-35B-A3B-GGUF`). GGUF loading supports merged/split Hyper-Connections (`hc_{attn,ffn}_down_inject`), merged/split DeltaNet (`attn_qkv_gate`, `ssm_beta_alpha`), separate QSA indexer (`indexer.{q,k}_proj`), **zero-copy CPU mmap** for the multi-GB `per_layer_token_embd.weight` PLE table (0 VRAM), a **single-stream GPU-resident CUDA forward pass** with automatic partial CPU-MoE spill, and auto-loading of the embedded `blk.{n}.nextn.*` MTP drafter.
 
 ---
 
