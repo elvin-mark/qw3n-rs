@@ -304,18 +304,23 @@ impl QwenModel {
         let seq_len = input_ids.len();
         let mut embeds = self.embed_tokens.lookup(input_ids);
 
+        let mut deepstack_embeds: Vec<Vec<f32>> = Vec::new();
+        let mut visual_positions: Vec<usize> = Vec::new();
         let pos_3d = if let (Some(pixels), Some(vis)) = (pixel_values, &self.vision) {
             if !image_grid_thw.is_empty() {
-                let img_embeds = vis.encode(pixels, image_grid_thw, &self.backend)?;
+                let (img_embeds, ds_embeds) =
+                    vis.encode_with_deepstack(pixels, image_grid_thw, &self.backend)?;
                 let mut img_tok = 0usize;
                 for (t, &id) in input_ids.iter().enumerate() {
                     if id == self.config.image_token_id {
                         let dst = &mut embeds[t * h_dim..(t + 1) * h_dim];
                         let src = &img_embeds[img_tok * h_dim..(img_tok + 1) * h_dim];
                         dst.copy_from_slice(src);
+                        visual_positions.push(t);
                         img_tok += 1;
                     }
                 }
+                deepstack_embeds = ds_embeds;
                 let (p3, delta) = compute_mrope_positions(
                     input_ids,
                     image_grid_thw,
@@ -343,7 +348,13 @@ impl QwenModel {
                 .collect()
         };
 
-        let hidden = self.forward_hidden_with_embeds(input_ids, embeds, &pos_3d, cache)?;
+        let ds_arg = if deepstack_embeds.is_empty() {
+            None
+        } else {
+            Some((visual_positions.as_slice(), deepstack_embeds.as_slice()))
+        };
+        let (hidden, _) =
+            self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, &pos_3d, cache, ds_arg)?;
         if all_logits {
             Ok(self.backend.linear(&hidden, &self.lm_head, None, seq_len))
         } else {
@@ -392,7 +403,7 @@ impl QwenModel {
                 [p, p, p]
             })
             .collect();
-        self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, &pos_3d, cache)
+        self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, &pos_3d, cache, None)
     }
 
     /// Core hidden-state forward pass supporting ALL Qwen architectures (Qwen2.5 → Qwen4-35B-A3B).
@@ -421,7 +432,7 @@ impl QwenModel {
         cache: &mut QwenCache,
     ) -> Result<Vec<f32>> {
         let (final_h, _) =
-            self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, pos_3d, cache)?;
+            self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, pos_3d, cache, None)?;
         Ok(final_h)
     }
 
@@ -431,6 +442,7 @@ impl QwenModel {
         embeds: Vec<f32>,
         pos_3d: &[[usize; 3]],
         cache: &mut QwenCache,
+        deepstack: Option<(&[usize], &[Vec<f32>])>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.config;
         let seq_len = input_ids.len();
@@ -522,6 +534,22 @@ impl QwenModel {
                 let sub_out = self.run_ffn_pub(&layer.ffn, &normed, seq_len);
                 for (dst, &src) in hidden.iter_mut().zip(sub_out.iter()) {
                     *dst += src;
+                }
+            }
+
+            // Optional Qwen3-VL DeepStack injection into decoder layers 0..K at visual token positions
+            if let Some((vis_positions, ds_layers)) = deepstack {
+                if let Some(ds_feats) = ds_layers.get(l) {
+                    for (vis_idx, &t) in vis_positions.iter().enumerate() {
+                        let src = &ds_feats[vis_idx * h_dim..(vis_idx + 1) * h_dim];
+                        for s in 0..hc_count {
+                            let off = (t * hc_count + s) * h_dim;
+                            let dst = &mut hidden[off..off + h_dim];
+                            for d in 0..h_dim {
+                                dst[d] += src[d];
+                            }
+                        }
+                    }
                 }
             }
             if past_len == 0

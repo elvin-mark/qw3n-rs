@@ -73,7 +73,7 @@ pub enum LayerType {
     IndexedAttention,
 }
 
-/// Vision encoder configuration for Qwen3.5 / Qwen4 multimodal models.
+/// Vision encoder configuration for Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5-VL, and Qwen4-VL.
 #[derive(Debug, Clone)]
 pub struct VisionConfig {
     pub depth: usize,
@@ -87,6 +87,16 @@ pub struct VisionConfig {
     pub out_hidden_size: usize,
     pub num_position_embeddings: usize,
     pub rope_theta: f64,
+    /// `true` for Qwen2.5-VL (RMSNorm without bias); `false` for LayerNorm (Qwen2/3/3.5/4-VL).
+    pub norm_is_rms: bool,
+    /// `true` for Qwen2-VL (`QuickGELU`); `false` for `gelu_pytorch_tanh` (Qwen3/3.5/4-VL) or SwiGLU.
+    pub use_quick_gelu: bool,
+    /// Windowed attention window size in pixels (`0` = full attention; `112` for Qwen2.5-VL).
+    pub window_size: usize,
+    /// Layer indices that use full attention when `window_size > 0` (Qwen2.5-VL).
+    pub fullatt_block_indexes: Vec<usize>,
+    /// Intermediate ViT layer indices tapped for Qwen3-VL DeepStack injection into decoder layers `0..K`.
+    pub deepstack_visual_indexes: Vec<usize>,
 }
 
 /// Unified model configuration for Qwen2.5, Qwen3, Qwen3-MoE, Qwen3.5, Qwen3.5-MoE, and Qwen4.
@@ -233,10 +243,10 @@ impl QwenConfig {
             .unwrap_or("qwen2");
 
         let arch = match raw_type {
-            "qwen2" => QwenArch::Qwen2,
+            "qwen2" | "qwen2_vl" | "qwen2_5_vl" => QwenArch::Qwen2,
             "qwen2_moe" => QwenArch::Qwen2Moe,
-            "qwen3" => QwenArch::Qwen3,
-            "qwen3_moe" => QwenArch::Qwen3Moe,
+            "qwen3" | "qwen3_vl" | "qwen3_vl_text" => QwenArch::Qwen3,
+            "qwen3_moe" | "qwen3_vl_moe" | "qwen3_vl_moe_text" => QwenArch::Qwen3Moe,
             "qwen3_5" | "qwen3_5_text" => QwenArch::Qwen3_5,
             "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_next" => QwenArch::Qwen3_5Moe,
             "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4" => QwenArch::Qwen4Exp,
@@ -311,7 +321,11 @@ impl QwenConfig {
 
         let vision_config = root.get("vision_config").and_then(|vc| {
             let depth = vc.get("depth").and_then(|v| v.as_usize())?;
-            let v_hidden = vc.get("hidden_size").and_then(|v| v.as_usize()).unwrap_or(1152);
+            let v_hidden = vc
+                .get("hidden_size")
+                .or_else(|| vc.get("embed_dim"))
+                .and_then(|v| v.as_usize())
+                .unwrap_or(1152);
             let v_inter = vc
                 .get("intermediate_size")
                 .and_then(|v| v.as_usize())
@@ -321,7 +335,11 @@ impl QwenConfig {
                 .or_else(|| vc.get("num_attention_heads"))
                 .and_then(|v| v.as_usize())
                 .unwrap_or(16);
-            let in_channels = vc.get("in_channels").and_then(|v| v.as_usize()).unwrap_or(3);
+            let in_channels = vc
+                .get("in_channels")
+                .or_else(|| vc.get("in_chans"))
+                .and_then(|v| v.as_usize())
+                .unwrap_or(3);
             let patch_size = vc.get("patch_size").and_then(|v| v.as_usize()).unwrap_or(16);
             let spatial_merge_size = vc
                 .get("spatial_merge_size")
@@ -338,12 +356,36 @@ impl QwenConfig {
             let num_position_embeddings = vc
                 .get("num_position_embeddings")
                 .and_then(|v| v.as_usize())
-                .unwrap_or(2304);
+                .unwrap_or(if matches!(raw_type, "qwen2_vl" | "qwen2_5_vl") {
+                    0
+                } else {
+                    2304
+                });
             let v_theta = vc
                 .get("rope_parameters")
                 .and_then(|rp| rp.get("rope_theta"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(10000.0);
+            let fullatt_block_indexes: Vec<usize> = vc
+                .get("fullatt_block_indexes")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|e| e.as_usize()).collect())
+                .unwrap_or_default();
+            let window_size = vc
+                .get("window_size")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0);
+            let deepstack_visual_indexes: Vec<usize> = vc
+                .get("deepstack_visual_indexes")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|e| e.as_usize()).collect())
+                .unwrap_or_default();
+            let norm_is_rms = raw_type == "qwen2_5_vl" || !fullatt_block_indexes.is_empty();
+            let use_quick_gelu = raw_type == "qwen2_vl"
+                || vc
+                    .get("hidden_act")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s == "quick_gelu");
             Some(VisionConfig {
                 depth,
                 hidden_size: v_hidden,
@@ -356,6 +398,11 @@ impl QwenConfig {
                 out_hidden_size,
                 num_position_embeddings,
                 rope_theta: v_theta,
+                norm_is_rms,
+                use_quick_gelu,
+                window_size,
+                fullatt_block_indexes,
+                deepstack_visual_indexes,
             })
         });
         let image_token_id = get_usize("image_token_id", 248056) as u32;
@@ -579,10 +626,10 @@ impl QwenConfig {
             .and_then(|v| v.as_str())
             .unwrap_or("qwen2");
         let arch = match arch_str {
-            "qwen2" => QwenArch::Qwen2,
+            "qwen2" | "qwen2vl" | "qwen25vl" => QwenArch::Qwen2,
             "qwen2moe" => QwenArch::Qwen2Moe,
-            "qwen3" => QwenArch::Qwen3,
-            "qwen3moe" => QwenArch::Qwen3Moe,
+            "qwen3" | "qwen3vl" => QwenArch::Qwen3,
+            "qwen3moe" | "qwen3vlmoe" => QwenArch::Qwen3Moe,
             "qwen35" => QwenArch::Qwen3_5,
             "qwen35moe" | "qwen3next" => QwenArch::Qwen3_5Moe,
             "qwen4" | "qwen4moe" | "qwen4_exp" | "qwen4exp" => QwenArch::Qwen4Exp,

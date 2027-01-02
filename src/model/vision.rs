@@ -1,11 +1,21 @@
-//! Vision Transformer (ViT) encoder for Qwen3.5 and Qwen4 multimodal models
-//! (`Qwen3_5MoeVisionModel` / `Qwen4ExpVisionModel`).
+//! Vision Transformer (ViT) encoder for Qwen2-VL, Qwen2.5-VL, Qwen3-VL (DeepStack),
+//! Qwen3.5-VL, Qwen3.6-VL, Qwen3.8-VL, and Qwen4-VL multimodal models.
 
 use crate::backend::{Backend, WeightMatrix};
 use crate::error::{Error, Result};
 use crate::formats::gguf::{GgmlType, GgufFile};
 use crate::formats::safetensors::SafeTensors;
 use crate::model::config::VisionConfig;
+
+#[inline]
+fn quick_gelu(x: f32) -> f32 {
+    x / (1.0 + (-1.702 * x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
 
 #[inline]
 fn gelu_pytorch_tanh(x: f32) -> f32 {
@@ -45,6 +55,53 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], rows: usize, dim: usize, eps: f32
     out
 }
 
+fn rms_norm(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let row = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let ss: f32 = row.iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (ss / (dim as f32) + eps).sqrt();
+        for d in 0..dim {
+            dst[d] = row[d] * inv * w[d];
+        }
+    }
+    out
+}
+
+fn vision_norm(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+    is_rms: bool,
+) -> Vec<f32> {
+    if is_rms {
+        rms_norm(x, w, rows, dim, eps)
+    } else {
+        layer_norm(x, w, b, rows, dim, eps)
+    }
+}
+
+pub enum VisionMlp {
+    Standard {
+        fc1: WeightMatrix,
+        fc1_bias: Vec<f32>,
+        fc2: WeightMatrix,
+        fc2_bias: Vec<f32>,
+    },
+    SwiGlu {
+        gate: WeightMatrix,
+        gate_bias: Option<Vec<f32>>,
+        up: WeightMatrix,
+        up_bias: Option<Vec<f32>>,
+        down: WeightMatrix,
+        down_bias: Option<Vec<f32>>,
+    },
+}
+
 pub struct VisionBlock {
     pub norm1_w: Vec<f32>,
     pub norm1_b: Vec<f32>,
@@ -54,10 +111,7 @@ pub struct VisionBlock {
     pub qkv_bias: Vec<f32>,
     pub proj: WeightMatrix,
     pub proj_bias: Vec<f32>,
-    pub mlp_fc1: WeightMatrix,
-    pub mlp_fc1_bias: Vec<f32>,
-    pub mlp_fc2: WeightMatrix,
-    pub mlp_fc2_bias: Vec<f32>,
+    pub mlp: VisionMlp,
 }
 
 pub struct VisionPatchMerger {
@@ -67,22 +121,26 @@ pub struct VisionPatchMerger {
     pub fc1_bias: Vec<f32>,
     pub fc2: WeightMatrix,
     pub fc2_bias: Vec<f32>,
+    /// `true` for Qwen3-VL DeepStack mergers (norm applied after grouping `merge^2` patches).
+    pub postshuffle_norm: bool,
 }
 
 pub struct QwenVisionModel {
     pub config: VisionConfig,
     pub patch_embed_w: WeightMatrix, // [hidden, C * T_p * P * P]
     pub patch_embed_b: Vec<f32>,
-    pub pos_embed: Vec<f32>, // [num_position_embeddings * hidden]
-    pub inv_freq: Vec<f32>,  // [head_dim / 4]
+    pub pos_embed: Option<Vec<f32>>, // Some([num_position_embeddings * hidden]) for Qwen3/3.5/4-VL
+    pub inv_freq: Vec<f32>,          // [head_dim / 4]
     pub blocks: Vec<VisionBlock>,
     pub merger: VisionPatchMerger,
+    /// Optional Qwen3-VL DeepStack mergers: `(vit_layer_idx, merger)` in injection order (`decoder layer 0, 1, ...`).
+    pub deepstack_mergers: Vec<(usize, VisionPatchMerger)>,
 }
 
 impl QwenVisionModel {
     pub fn load_safetensors(
         st: &SafeTensors,
-        cfg: VisionConfig,
+        mut cfg: VisionConfig,
         backend: &Backend,
     ) -> Result<Self> {
         let p = if st.contains("model.visual.patch_embed.proj.weight") {
@@ -98,10 +156,29 @@ impl QwenVisionModel {
             WeightMatrix::new(out_f, in_f, data, backend)
         };
         let load_vec = |name: &str| -> Result<Vec<f32>> { Ok(st.load_f32(name)?.1) };
+        let load_opt_vec = |name: &str, len: usize| -> Result<Vec<f32>> {
+            if st.contains(name) {
+                Ok(st.load_f32(name)?.1)
+            } else {
+                Ok(vec![0.0f32; len])
+            }
+        };
 
         let patch_embed_w = load_mat(&format!("{p}.patch_embed.proj.weight"))?;
-        let patch_embed_b = load_vec(&format!("{p}.patch_embed.proj.bias"))?;
-        let pos_embed = load_vec(&format!("{p}.pos_embed.weight"))?;
+        let patch_embed_b = load_opt_vec(&format!("{p}.patch_embed.proj.bias"), cfg.hidden_size)?;
+        let pos_embed = if st.contains(&format!("{p}.pos_embed.weight")) {
+            let pe = load_vec(&format!("{p}.pos_embed.weight"))?;
+            cfg.num_position_embeddings = pe.len() / cfg.hidden_size;
+            Some(pe)
+        } else {
+            cfg.num_position_embeddings = 0;
+            None
+        };
+
+        // Auto-detect RMSNorm if norm1.bias is absent
+        if !st.contains(&format!("{p}.blocks.0.norm1.bias")) {
+            cfg.norm_is_rms = true;
+        }
 
         let head_dim = cfg.hidden_size / cfg.num_heads;
         let spatial_dim = head_dim / 2;
@@ -115,31 +192,111 @@ impl QwenVisionModel {
         let mut blocks = Vec::with_capacity(cfg.depth);
         for i in 0..cfg.depth {
             let bp = format!("{p}.blocks.{i}");
+            let mlp = if st.contains(&format!("{bp}.mlp.gate_proj.weight")) {
+                VisionMlp::SwiGlu {
+                    gate: load_mat(&format!("{bp}.mlp.gate_proj.weight"))?,
+                    gate_bias: if st.contains(&format!("{bp}.mlp.gate_proj.bias")) {
+                        Some(load_vec(&format!("{bp}.mlp.gate_proj.bias"))?)
+                    } else {
+                        None
+                    },
+                    up: load_mat(&format!("{bp}.mlp.up_proj.weight"))?,
+                    up_bias: if st.contains(&format!("{bp}.mlp.up_proj.bias")) {
+                        Some(load_vec(&format!("{bp}.mlp.up_proj.bias"))?)
+                    } else {
+                        None
+                    },
+                    down: load_mat(&format!("{bp}.mlp.down_proj.weight"))?,
+                    down_bias: if st.contains(&format!("{bp}.mlp.down_proj.bias")) {
+                        Some(load_vec(&format!("{bp}.mlp.down_proj.bias"))?)
+                    } else {
+                        None
+                    },
+                }
+            } else {
+                let (fc1_n, fc2_n) = if st.contains(&format!("{bp}.mlp.linear_fc1.weight")) {
+                    (format!("{bp}.mlp.linear_fc1"), format!("{bp}.mlp.linear_fc2"))
+                } else {
+                    (format!("{bp}.mlp.fc1"), format!("{bp}.mlp.fc2"))
+                };
+                let fc1 = load_mat(&format!("{fc1_n}.weight"))?;
+                let fc1_bias = load_opt_vec(&format!("{fc1_n}.bias"), fc1.out_features)?;
+                let fc2 = load_mat(&format!("{fc2_n}.weight"))?;
+                let fc2_bias = load_opt_vec(&format!("{fc2_n}.bias"), fc2.out_features)?;
+                VisionMlp::Standard {
+                    fc1,
+                    fc1_bias,
+                    fc2,
+                    fc2_bias,
+                }
+            };
             blocks.push(VisionBlock {
                 norm1_w: load_vec(&format!("{bp}.norm1.weight"))?,
-                norm1_b: load_vec(&format!("{bp}.norm1.bias"))?,
+                norm1_b: load_opt_vec(&format!("{bp}.norm1.bias"), cfg.hidden_size)?,
                 norm2_w: load_vec(&format!("{bp}.norm2.weight"))?,
-                norm2_b: load_vec(&format!("{bp}.norm2.bias"))?,
+                norm2_b: load_opt_vec(&format!("{bp}.norm2.bias"), cfg.hidden_size)?,
                 qkv: load_mat(&format!("{bp}.attn.qkv.weight"))?,
-                qkv_bias: load_vec(&format!("{bp}.attn.qkv.bias"))?,
+                qkv_bias: load_opt_vec(&format!("{bp}.attn.qkv.bias"), 3 * cfg.hidden_size)?,
                 proj: load_mat(&format!("{bp}.attn.proj.weight"))?,
-                proj_bias: load_vec(&format!("{bp}.attn.proj.bias"))?,
-                mlp_fc1: load_mat(&format!("{bp}.mlp.linear_fc1.weight"))?,
-                mlp_fc1_bias: load_vec(&format!("{bp}.mlp.linear_fc1.bias"))?,
-                mlp_fc2: load_mat(&format!("{bp}.mlp.linear_fc2.weight"))?,
-                mlp_fc2_bias: load_vec(&format!("{bp}.mlp.linear_fc2.bias"))?,
+                proj_bias: load_opt_vec(&format!("{bp}.attn.proj.bias"), cfg.hidden_size)?,
+                mlp,
             });
         }
 
         let mp = format!("{p}.merger");
-        let merger = VisionPatchMerger {
-            norm_w: load_vec(&format!("{mp}.norm.weight"))?,
-            norm_b: load_vec(&format!("{mp}.norm.bias"))?,
-            fc1: load_mat(&format!("{mp}.linear_fc1.weight"))?,
-            fc1_bias: load_vec(&format!("{mp}.linear_fc1.bias"))?,
-            fc2: load_mat(&format!("{mp}.linear_fc2.weight"))?,
-            fc2_bias: load_vec(&format!("{mp}.linear_fc2.bias"))?,
+        let (m_norm_w, m_norm_b) = if st.contains(&format!("{mp}.norm.weight")) {
+            let nw = load_vec(&format!("{mp}.norm.weight"))?;
+            let nb = load_opt_vec(&format!("{mp}.norm.bias"), nw.len())?;
+            (nw, nb)
+        } else {
+            let nw = load_vec(&format!("{mp}.ln_q.weight"))?;
+            let nb = load_opt_vec(&format!("{mp}.ln_q.bias"), nw.len())?;
+            (nw, nb)
         };
+        let (m_fc1_n, m_fc2_n) = if st.contains(&format!("{mp}.linear_fc1.weight")) {
+            (format!("{mp}.linear_fc1"), format!("{mp}.linear_fc2"))
+        } else {
+            (format!("{mp}.mlp.0"), format!("{mp}.mlp.2"))
+        };
+        let m_fc1 = load_mat(&format!("{m_fc1_n}.weight"))?;
+        let m_fc1_bias = load_opt_vec(&format!("{m_fc1_n}.bias"), m_fc1.out_features)?;
+        let m_fc2 = load_mat(&format!("{m_fc2_n}.weight"))?;
+        let m_fc2_bias = load_opt_vec(&format!("{m_fc2_n}.bias"), m_fc2.out_features)?;
+        let merger = VisionPatchMerger {
+            norm_w: m_norm_w,
+            norm_b: m_norm_b,
+            fc1: m_fc1,
+            fc1_bias: m_fc1_bias,
+            fc2: m_fc2,
+            fc2_bias: m_fc2_bias,
+            postshuffle_norm: false,
+        };
+
+        // Optional Qwen3-VL DeepStack mergers
+        let mut deepstack_mergers = Vec::new();
+        for (k, &vit_idx) in cfg.deepstack_visual_indexes.iter().enumerate() {
+            let dp = format!("{p}.deepstack_merger_list.{k}");
+            if st.contains(&format!("{dp}.norm.weight")) {
+                let nw = load_vec(&format!("{dp}.norm.weight"))?;
+                let nb = load_opt_vec(&format!("{dp}.norm.bias"), nw.len())?;
+                let fc1 = load_mat(&format!("{dp}.linear_fc1.weight"))?;
+                let fc1_bias = load_opt_vec(&format!("{dp}.linear_fc1.bias"), fc1.out_features)?;
+                let fc2 = load_mat(&format!("{dp}.linear_fc2.weight"))?;
+                let fc2_bias = load_opt_vec(&format!("{dp}.linear_fc2.bias"), fc2.out_features)?;
+                deepstack_mergers.push((
+                    vit_idx,
+                    VisionPatchMerger {
+                        norm_w: nw,
+                        norm_b: nb,
+                        fc1,
+                        fc1_bias,
+                        fc2,
+                        fc2_bias,
+                        postshuffle_norm: true,
+                    },
+                ));
+            }
+        }
 
         Ok(Self {
             config: cfg,
@@ -149,14 +306,21 @@ impl QwenVisionModel {
             inv_freq,
             blocks,
             merger,
+            deepstack_mergers,
         })
     }
 
-    /// Load a Qwen Vision encoder from a `llama.cpp` `mmproj-*.gguf` file.
+    /// Load a Qwen Vision encoder (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5-VL, Qwen4-VL)
+    /// from a `llama.cpp` `mmproj-*.gguf` file.
     pub fn load_gguf(gguf: &GgufFile, backend: &Backend) -> Result<Self> {
         let meta_usize = |k: &str, def: usize| -> usize {
             gguf.get_meta(k).and_then(|v| v.as_usize()).unwrap_or(def)
         };
+        let proj_type = gguf
+            .get_meta("clip.projector_type")
+            .or_else(|| gguf.get_meta("clip.vision.projector_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let depth = meta_usize("clip.vision.block_count", 27);
         let hidden_size = meta_usize("clip.vision.embedding_length", 1152);
         let intermediate_size = meta_usize("clip.vision.feed_forward_length", 4304);
@@ -172,7 +336,36 @@ impl QwenVisionModel {
             .and_then(|v| v.as_f64())
             .unwrap_or(10000.0);
 
+        let n_wa_pattern = meta_usize("clip.vision.n_wa_pattern", 0);
+        let fullatt_block_indexes: Vec<usize> = if n_wa_pattern > 0 {
+            (0..depth)
+                .filter(|&i| (i + 1).is_multiple_of(n_wa_pattern))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let window_size = if n_wa_pattern > 0 {
+            meta_usize("clip.vision.window_size", 112)
+        } else {
+            meta_usize("clip.vision.window_size", 0)
+        };
+        let has_pos_embed = gguf.contains("v.position_embd.weight");
+        let norm_is_rms = proj_type.contains("2.5")
+            || proj_type.contains("25")
+            || n_wa_pattern > 0
+            || !gguf.contains("v.blk.0.ln1.bias");
+        let use_quick_gelu = !norm_is_rms
+            && !has_pos_embed
+            && (proj_type.contains("qwen2vl") || !gguf.contains("v.patch_embd.bias"));
+
         let load_f32_vec = |name: &str| -> Result<Vec<f32>> { Ok(gguf.load_f32(name)?.1) };
+        let load_opt_f32_vec = |name: &str, len: usize| -> Result<Vec<f32>> {
+            if gguf.contains(name) {
+                Ok(gguf.load_f32(name)?.1)
+            } else {
+                Ok(vec![0.0f32; len])
+            }
+        };
         let load_mat = |name: &str| -> Result<WeightMatrix> {
             let (info, shared) = gguf.tensor_shared(name)?;
             let in_f = info.dims[0];
@@ -204,17 +397,18 @@ impl QwenVisionModel {
             let total: usize = pe0_dims.iter().product();
             WeightMatrix::new(hidden_size, total / hidden_size, pe0_data, backend)?
         };
-        let patch_embed_b = if gguf.contains("v.patch_embd.bias") {
-            load_f32_vec("v.patch_embd.bias")?
-        } else {
-            vec![0.0f32; hidden_size]
-        };
+        let patch_embed_b = load_opt_f32_vec("v.patch_embd.bias", hidden_size)?;
 
-        let (pos_dims, pos_embed) = gguf.load_f32("v.position_embd.weight")?;
-        let num_position_embeddings = if pos_dims.len() >= 2 {
-            pos_dims[1]
+        let (pos_embed, num_position_embeddings) = if has_pos_embed {
+            let (pos_dims, pe) = gguf.load_f32("v.position_embd.weight")?;
+            let npos = if pos_dims.len() >= 2 {
+                pos_dims[1]
+            } else {
+                pe.len() / hidden_size
+            };
+            (Some(pe), npos)
         } else {
-            pos_embed.len() / hidden_size
+            (None, 0)
         };
 
         let head_dim = hidden_size / num_heads;
@@ -227,12 +421,14 @@ impl QwenVisionModel {
             .collect();
 
         let mut blocks = Vec::with_capacity(depth);
+        let mut deepstack_mergers = Vec::new();
+        let mut deepstack_visual_indexes = Vec::new();
         for i in 0..depth {
             let bp = format!("v.blk.{i}");
             let (qkv, qkv_bias) = if gguf.contains(&format!("{bp}.attn_qkv.weight")) {
                 (
                     load_mat(&format!("{bp}.attn_qkv.weight"))?,
-                    load_f32_vec(&format!("{bp}.attn_qkv.bias"))?,
+                    load_opt_f32_vec(&format!("{bp}.attn_qkv.bias"), 3 * hidden_size)?,
                 )
             } else {
                 // Concatenate separate attn_q, attn_k, attn_v into fused QKV
@@ -241,28 +437,84 @@ impl QwenVisionModel {
                 w_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_k.weight"))?);
                 w_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_v.weight"))?);
                 let mut b_all = Vec::with_capacity(3 * hidden_size);
-                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_q.bias"))?);
-                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_k.bias"))?);
-                b_all.extend_from_slice(&load_f32_vec(&format!("{bp}.attn_v.bias"))?);
+                b_all.extend_from_slice(&load_opt_f32_vec(&format!("{bp}.attn_q.bias"), hidden_size)?);
+                b_all.extend_from_slice(&load_opt_f32_vec(&format!("{bp}.attn_k.bias"), hidden_size)?);
+                b_all.extend_from_slice(&load_opt_f32_vec(&format!("{bp}.attn_v.bias"), hidden_size)?);
                 (
                     WeightMatrix::new(3 * hidden_size, hidden_size, w_all, backend)?,
                     b_all,
                 )
             };
+            let mlp = if gguf.contains(&format!("{bp}.ffn_gate.weight")) {
+                VisionMlp::SwiGlu {
+                    gate: load_mat(&format!("{bp}.ffn_gate.weight"))?,
+                    gate_bias: if gguf.contains(&format!("{bp}.ffn_gate.bias")) {
+                        Some(load_f32_vec(&format!("{bp}.ffn_gate.bias"))?)
+                    } else {
+                        None
+                    },
+                    up: load_mat(&format!("{bp}.ffn_up.weight"))?,
+                    up_bias: if gguf.contains(&format!("{bp}.ffn_up.bias")) {
+                        Some(load_f32_vec(&format!("{bp}.ffn_up.bias"))?)
+                    } else {
+                        None
+                    },
+                    down: load_mat(&format!("{bp}.ffn_down.weight"))?,
+                    down_bias: if gguf.contains(&format!("{bp}.ffn_down.bias")) {
+                        Some(load_f32_vec(&format!("{bp}.ffn_down.bias"))?)
+                    } else {
+                        None
+                    },
+                }
+            } else {
+                let fc1 = load_mat(&format!("{bp}.ffn_up.weight"))?;
+                let fc1_bias = load_opt_f32_vec(&format!("{bp}.ffn_up.bias"), fc1.out_features)?;
+                let fc2 = load_mat(&format!("{bp}.ffn_down.weight"))?;
+                let fc2_bias = load_opt_f32_vec(&format!("{bp}.ffn_down.bias"), fc2.out_features)?;
+                VisionMlp::Standard {
+                    fc1,
+                    fc1_bias,
+                    fc2,
+                    fc2_bias,
+                }
+            };
             blocks.push(VisionBlock {
                 norm1_w: load_f32_vec(&format!("{bp}.ln1.weight"))?,
-                norm1_b: load_f32_vec(&format!("{bp}.ln1.bias"))?,
+                norm1_b: load_opt_f32_vec(&format!("{bp}.ln1.bias"), hidden_size)?,
                 norm2_w: load_f32_vec(&format!("{bp}.ln2.weight"))?,
-                norm2_b: load_f32_vec(&format!("{bp}.ln2.bias"))?,
+                norm2_b: load_opt_f32_vec(&format!("{bp}.ln2.bias"), hidden_size)?,
                 qkv,
                 qkv_bias,
                 proj: load_mat(&format!("{bp}.attn_out.weight"))?,
-                proj_bias: load_f32_vec(&format!("{bp}.attn_out.bias"))?,
-                mlp_fc1: load_mat(&format!("{bp}.ffn_up.weight"))?,
-                mlp_fc1_bias: load_f32_vec(&format!("{bp}.ffn_up.bias"))?,
-                mlp_fc2: load_mat(&format!("{bp}.ffn_down.weight"))?,
-                mlp_fc2_bias: load_f32_vec(&format!("{bp}.ffn_down.bias"))?,
+                proj_bias: load_opt_f32_vec(&format!("{bp}.attn_out.bias"), hidden_size)?,
+                mlp,
             });
+
+            // Optional Qwen3-VL DeepStack merger attached to this ViT layer
+            let ds_norm_name = format!("v.deepstack.{i}.norm.weight");
+            if gguf.contains(&ds_norm_name) {
+                let nw = load_f32_vec(&ds_norm_name)?;
+                let nb = load_opt_f32_vec(&format!("v.deepstack.{i}.norm.bias"), nw.len())?;
+                let fc1 = load_mat(&format!("v.deepstack.{i}.fc1.weight"))?;
+                let fc1_bias =
+                    load_opt_f32_vec(&format!("v.deepstack.{i}.fc1.bias"), fc1.out_features)?;
+                let fc2 = load_mat(&format!("v.deepstack.{i}.fc2.weight"))?;
+                let fc2_bias =
+                    load_opt_f32_vec(&format!("v.deepstack.{i}.fc2.bias"), fc2.out_features)?;
+                deepstack_visual_indexes.push(i);
+                deepstack_mergers.push((
+                    i,
+                    VisionPatchMerger {
+                        norm_w: nw,
+                        norm_b: nb,
+                        fc1,
+                        fc1_bias,
+                        fc2,
+                        fc2_bias,
+                        postshuffle_norm: true,
+                    },
+                ));
+            }
         }
 
         let norm_w_name = if gguf.contains("v.post_ln.weight") {
@@ -275,13 +527,20 @@ impl QwenVisionModel {
         } else {
             "mm.norm.bias"
         };
+        let norm_w = load_f32_vec(norm_w_name)?;
+        let norm_b = load_opt_f32_vec(norm_b_name, norm_w.len())?;
+        let fc1 = load_mat("mm.0.weight")?;
+        let fc1_bias = load_opt_f32_vec("mm.0.bias", fc1.out_features)?;
+        let fc2 = load_mat("mm.2.weight")?;
+        let fc2_bias = load_opt_f32_vec("mm.2.bias", fc2.out_features)?;
         let merger = VisionPatchMerger {
-            norm_w: load_f32_vec(norm_w_name)?,
-            norm_b: load_f32_vec(norm_b_name)?,
-            fc1: load_mat("mm.0.weight")?,
-            fc1_bias: load_f32_vec("mm.0.bias")?,
-            fc2: load_mat("mm.2.weight")?,
-            fc2_bias: load_f32_vec("mm.2.bias")?,
+            norm_w,
+            norm_b,
+            fc1,
+            fc1_bias,
+            fc2,
+            fc2_bias,
+            postshuffle_norm: false,
         };
 
         let cfg = VisionConfig {
@@ -296,6 +555,11 @@ impl QwenVisionModel {
             out_hidden_size,
             num_position_embeddings,
             rope_theta,
+            norm_is_rms,
+            use_quick_gelu,
+            window_size,
+            fullatt_block_indexes,
+            deepstack_visual_indexes,
         };
         Ok(Self {
             config: cfg,
@@ -305,7 +569,52 @@ impl QwenVisionModel {
             inv_freq,
             blocks,
             merger,
+            deepstack_mergers,
         })
+    }
+
+    fn run_merger(
+        &self,
+        merger: &VisionPatchMerger,
+        hidden: &[f32],
+        total_patches: usize,
+        backend: &Backend,
+    ) -> Vec<f32> {
+        let h_dim = self.config.hidden_size;
+        let merge = self.config.spatial_merge_size;
+        let merge_sq = merge * merge;
+        let merged_tokens = total_patches / merge_sq;
+        let m_normed = if merger.postshuffle_norm {
+            vision_norm(
+                hidden,
+                &merger.norm_w,
+                &merger.norm_b,
+                merged_tokens,
+                h_dim * merge_sq,
+                1e-6,
+                self.config.norm_is_rms,
+            )
+        } else {
+            vision_norm(
+                hidden,
+                &merger.norm_w,
+                &merger.norm_b,
+                total_patches,
+                h_dim,
+                1e-6,
+                self.config.norm_is_rms,
+            )
+        };
+        let mut fc1 = backend.linear(
+            &m_normed,
+            &merger.fc1,
+            Some(&merger.fc1_bias),
+            merged_tokens,
+        );
+        for val in &mut fc1 {
+            *val = gelu_exact(*val);
+        }
+        backend.linear(&fc1, &merger.fc2, Some(&merger.fc2_bias), merged_tokens)
     }
 
     /// Encode packed patch pixels `[total_patches, C * T_p * P * P]` with `grid_thw: &[[usize; 3]]`
@@ -316,6 +625,18 @@ impl QwenVisionModel {
         grid_thw: &[[usize; 3]],
         backend: &Backend,
     ) -> Result<Vec<f32>> {
+        self.encode_with_deepstack(pixel_values, grid_thw, backend)
+            .map(|(e, _)| e)
+    }
+
+    /// Encode packed patch pixels into `(main_embeds, deepstack_embeds_per_tap)`.
+    /// `deepstack_embeds_per_tap` is non-empty for Qwen3-VL models (injected into decoder layers `0..K`).
+    pub fn encode_with_deepstack(
+        &self,
+        pixel_values: &[f32],
+        grid_thw: &[[usize; 3]],
+        backend: &Backend,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let cfg = &self.config;
         let h_dim = cfg.hidden_size;
         let nh = cfg.num_heads;
@@ -341,9 +662,15 @@ impl QwenVisionModel {
             total_patches,
         );
 
-        // 2. Bilinear align_corners=true interpolated 2D learned position embeddings
+        // 2. Collect 2D patch coordinates, optional bilinear learned pos_embed, and optional window IDs
         let side = (cfg.num_position_embeddings as f64).sqrt() as usize;
+        let win_patches = if cfg.window_size > 0 && cfg.patch_size > 0 {
+            (cfg.window_size / cfg.patch_size).max(1)
+        } else {
+            0
+        };
         let mut pos_ids_hw: Vec<(usize, usize)> = Vec::with_capacity(total_patches);
+        let mut window_ids: Vec<(usize, usize)> = Vec::with_capacity(total_patches);
         let mut cu_seqlens: Vec<usize> = vec![0];
         let mut patch_cursor = 0usize;
 
@@ -358,21 +685,27 @@ impl QwenVisionModel {
                                 let row = bh * merge + ih;
                                 let col = bw * merge + iw;
                                 pos_ids_hw.push((row, col));
+                                if win_patches > 0 {
+                                    window_ids.push((row / win_patches, col / win_patches));
+                                }
 
                                 // Bilinear interpolation (align_corners=true) into [side, side]
-                                let (r0, r1, wr0, wr1) = bilinear_taps(row, h, side);
-                                let (c0, c1, wc0, wc1) = bilinear_taps(col, w, side);
-                                let dst = &mut hidden[patch_cursor * h_dim..(patch_cursor + 1) * h_dim];
-                                let taps = [
-                                    (r0 * side + c0, wr0 * wc0),
-                                    (r0 * side + c1, wr0 * wc1),
-                                    (r1 * side + c0, wr1 * wc0),
-                                    (r1 * side + c1, wr1 * wc1),
-                                ];
-                                for (idx, wt) in taps {
-                                    let pe = &self.pos_embed[idx * h_dim..(idx + 1) * h_dim];
-                                    for d in 0..h_dim {
-                                        dst[d] += pe[d] * wt;
+                                if let Some(pos_embed) = &self.pos_embed {
+                                    let (r0, r1, wr0, wr1) = bilinear_taps(row, h, side);
+                                    let (c0, c1, wc0, wc1) = bilinear_taps(col, w, side);
+                                    let dst = &mut hidden
+                                        [patch_cursor * h_dim..(patch_cursor + 1) * h_dim];
+                                    let taps = [
+                                        (r0 * side + c0, wr0 * wc0),
+                                        (r0 * side + c1, wr0 * wc1),
+                                        (r1 * side + c0, wr1 * wc0),
+                                        (r1 * side + c1, wr1 * wc1),
+                                    ];
+                                    for (idx, wt) in taps {
+                                        let pe = &pos_embed[idx * h_dim..(idx + 1) * h_dim];
+                                        for d in 0..h_dim {
+                                            dst[d] += pe[d] * wt;
+                                        }
                                     }
                                 }
                                 patch_cursor += 1;
@@ -407,8 +740,17 @@ impl QwenVisionModel {
 
         // 4. ViT Blocks
         let scale = 1.0 / (hd as f32).sqrt();
-        for blk in &self.blocks {
-            let normed = layer_norm(&hidden, &blk.norm1_w, &blk.norm1_b, total_patches, h_dim, 1e-6);
+        let mut deepstack_outputs = Vec::with_capacity(self.deepstack_mergers.len());
+        for (layer_idx, blk) in self.blocks.iter().enumerate() {
+            let normed = vision_norm(
+                &hidden,
+                &blk.norm1_w,
+                &blk.norm1_b,
+                total_patches,
+                h_dim,
+                1e-6,
+                cfg.norm_is_rms,
+            );
             let qkv = backend.linear(&normed, &blk.qkv, Some(&blk.qkv_bias), total_patches);
 
             // Split qkv [N, 3, nh, hd] -> Q, K, V [N, nh, hd] and apply 2D RoPE
@@ -436,7 +778,8 @@ impl QwenVisionModel {
                 }
             }
 
-            // Packed bidirectional attention per cu_seqlens segment
+            // Packed bidirectional attention per cu_seqlens segment (full or Qwen2.5-VL windowed)
+            let use_window = win_patches > 0 && !cfg.fullatt_block_indexes.contains(&layer_idx);
             let mut attn_out = vec![0.0f32; total_patches * h_dim];
             for seg in cu_seqlens.windows(2) {
                 let (s0, s1) = (seg[0], seg[1]);
@@ -444,9 +787,14 @@ impl QwenVisionModel {
                 let mut scores = vec![0.0f32; len];
                 for h in 0..nh {
                     for qi in 0..len {
+                        let q_win = if use_window { window_ids[s0 + qi] } else { (0, 0) };
                         let q_vec = &q[((s0 + qi) * nh + h) * hd..((s0 + qi) * nh + h + 1) * hd];
                         let mut max_s = f32::NEG_INFINITY;
                         for ki in 0..len {
+                            if use_window && window_ids[s0 + ki] != q_win {
+                                scores[ki] = f32::NEG_INFINITY;
+                                continue;
+                            }
                             let k_vec = &k[((s0 + ki) * nh + h) * hd..((s0 + ki) * nh + h + 1) * hd];
                             let mut dot = 0.0f32;
                             for d in 0..hd {
@@ -460,13 +808,21 @@ impl QwenVisionModel {
                         }
                         let mut sum_e = 0.0f32;
                         for s in &mut scores {
-                            *s = (*s - max_s).exp();
-                            sum_e += *s;
+                            if s.is_finite() {
+                                *s = (*s - max_s).exp();
+                                sum_e += *s;
+                            } else {
+                                *s = 0.0;
+                            }
                         }
-                        let inv_s = 1.0 / sum_e;
-                        let o_vec = &mut attn_out[((s0 + qi) * nh + h) * hd..((s0 + qi) * nh + h + 1) * hd];
+                        let inv_s = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                        let o_vec =
+                            &mut attn_out[((s0 + qi) * nh + h) * hd..((s0 + qi) * nh + h + 1) * hd];
                         for ki in 0..len {
                             let w = scores[ki] * inv_s;
+                            if w == 0.0 {
+                                continue;
+                            }
                             let v_vec = &v[((s0 + ki) * nh + h) * hd..((s0 + ki) * nh + h + 1) * hd];
                             for d in 0..hd {
                                 o_vec[d] += w * v_vec[d];
@@ -481,44 +837,66 @@ impl QwenVisionModel {
                 *dst += src;
             }
 
-            // Vision MLP: norm2 -> fc1 -> gelu_pytorch_tanh -> fc2 -> residual
-            let normed2 = layer_norm(&hidden, &blk.norm2_w, &blk.norm2_b, total_patches, h_dim, 1e-6);
-            let mut fc1 = backend.linear(&normed2, &blk.mlp_fc1, Some(&blk.mlp_fc1_bias), total_patches);
-            for val in &mut fc1 {
-                *val = gelu_pytorch_tanh(*val);
-            }
-            let fc2 = backend.linear(&fc1, &blk.mlp_fc2, Some(&blk.mlp_fc2_bias), total_patches);
-            for (dst, &src) in hidden.iter_mut().zip(fc2.iter()) {
+            // Vision MLP: Standard (GELU / QuickGELU) or SwiGLU (Qwen2.5-VL)
+            let normed2 = vision_norm(
+                &hidden,
+                &blk.norm2_w,
+                &blk.norm2_b,
+                total_patches,
+                h_dim,
+                1e-6,
+                cfg.norm_is_rms,
+            );
+            let mlp_out = match &blk.mlp {
+                VisionMlp::Standard {
+                    fc1,
+                    fc1_bias,
+                    fc2,
+                    fc2_bias,
+                } => {
+                    let mut h1 = backend.linear(&normed2, fc1, Some(fc1_bias), total_patches);
+                    if cfg.use_quick_gelu {
+                        for val in &mut h1 {
+                            *val = quick_gelu(*val);
+                        }
+                    } else {
+                        for val in &mut h1 {
+                            *val = gelu_pytorch_tanh(*val);
+                        }
+                    }
+                    backend.linear(&h1, fc2, Some(fc2_bias), total_patches)
+                }
+                VisionMlp::SwiGlu {
+                    gate,
+                    gate_bias,
+                    up,
+                    up_bias,
+                    down,
+                    down_bias,
+                } => {
+                    let mut g = backend.linear(&normed2, gate, gate_bias.as_deref(), total_patches);
+                    let u = backend.linear(&normed2, up, up_bias.as_deref(), total_patches);
+                    for (gv, &uv) in g.iter_mut().zip(u.iter()) {
+                        *gv = silu(*gv) * uv;
+                    }
+                    backend.linear(&g, down, down_bias.as_deref(), total_patches)
+                }
+            };
+            for (dst, &src) in hidden.iter_mut().zip(mlp_out.iter()) {
                 *dst += src;
+            }
+
+            // Qwen3-VL DeepStack tap
+            for (tap_idx, ds_merger) in &self.deepstack_mergers {
+                if *tap_idx == layer_idx {
+                    deepstack_outputs.push(self.run_merger(ds_merger, &hidden, total_patches, backend));
+                }
             }
         }
 
-        // 5. PatchMerger (use_postshuffle_norm = false):
-        //    LayerNorm(hidden_size) -> reshape [N / merge^2, hidden * merge^2] -> fc1 -> GELU(exact) -> fc2
-        let m_normed = layer_norm(
-            &hidden,
-            &self.merger.norm_w,
-            &self.merger.norm_b,
-            total_patches,
-            h_dim,
-            1e-6,
-        );
-        let merged_tokens = total_patches / (merge * merge);
-        let mut fc1 = backend.linear(
-            &m_normed,
-            &self.merger.fc1,
-            Some(&self.merger.fc1_bias),
-            merged_tokens,
-        );
-        for val in &mut fc1 {
-            *val = gelu_exact(*val);
-        }
-        Ok(backend.linear(
-            &fc1,
-            &self.merger.fc2,
-            Some(&self.merger.fc2_bias),
-            merged_tokens,
-        ))
+        // 5. Final PatchMerger
+        let main_embeds = self.run_merger(&self.merger, &hidden, total_patches, backend);
+        Ok((main_embeds, deepstack_outputs))
     }
 }
 
@@ -600,4 +978,226 @@ pub fn preprocess_image_for_qwen(
     }
 
     (patches, [grid_t, grid_h, grid_w])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DevicePreference;
+
+    fn make_mat(out_f: usize, in_f: usize, val: f32, backend: &Backend) -> WeightMatrix {
+        WeightMatrix::new(out_f, in_f, vec![val; out_f * in_f], backend).unwrap()
+    }
+
+    #[test]
+    fn vision_encodes_qwen2vl_qwen25vl_and_qwen3vl_deepstack() {
+        let backend = Backend::new(DevicePreference::Cpu).unwrap();
+        let h_dim = 8usize;
+        let inter = 12usize;
+        let out_dim = 6usize;
+        let merge = 2usize;
+        let merge_sq = merge * merge;
+
+        // 1. Qwen2-VL (patch=14, LayerNorm, QuickGELU, no pos_embed)
+        {
+            let patch_size = 14usize;
+            let patch_in = 3 * 2 * patch_size * patch_size;
+            let cfg = VisionConfig {
+                depth: 1,
+                hidden_size: h_dim,
+                intermediate_size: inter,
+                num_heads: 2,
+                in_channels: 3,
+                patch_size,
+                spatial_merge_size: merge,
+                temporal_patch_size: 2,
+                out_hidden_size: out_dim,
+                num_position_embeddings: 0,
+                rope_theta: 10000.0,
+                norm_is_rms: false,
+                use_quick_gelu: true,
+                window_size: 0,
+                fullatt_block_indexes: vec![],
+                deepstack_visual_indexes: vec![],
+            };
+            let vis = QwenVisionModel {
+                config: cfg,
+                patch_embed_w: make_mat(h_dim, patch_in, 0.01, &backend),
+                patch_embed_b: vec![0.0; h_dim],
+                pos_embed: None,
+                inv_freq: vec![1.0],
+                blocks: vec![VisionBlock {
+                    norm1_w: vec![1.0; h_dim],
+                    norm1_b: vec![0.0; h_dim],
+                    norm2_w: vec![1.0; h_dim],
+                    norm2_b: vec![0.0; h_dim],
+                    qkv: make_mat(3 * h_dim, h_dim, 0.02, &backend),
+                    qkv_bias: vec![0.0; 3 * h_dim],
+                    proj: make_mat(h_dim, h_dim, 0.02, &backend),
+                    proj_bias: vec![0.0; h_dim],
+                    mlp: VisionMlp::Standard {
+                        fc1: make_mat(inter, h_dim, 0.02, &backend),
+                        fc1_bias: vec![0.0; inter],
+                        fc2: make_mat(h_dim, inter, 0.02, &backend),
+                        fc2_bias: vec![0.0; h_dim],
+                    },
+                }],
+                merger: VisionPatchMerger {
+                    norm_w: vec![1.0; h_dim],
+                    norm_b: vec![0.0; h_dim],
+                    fc1: make_mat(h_dim * merge_sq, h_dim * merge_sq, 0.02, &backend),
+                    fc1_bias: vec![0.0; h_dim * merge_sq],
+                    fc2: make_mat(out_dim, h_dim * merge_sq, 0.02, &backend),
+                    fc2_bias: vec![0.0; out_dim],
+                    postshuffle_norm: false,
+                },
+                deepstack_mergers: vec![],
+            };
+            let pixels = vec![0.1f32; 4 * patch_in];
+            let (emb, ds) = vis.encode_with_deepstack(&pixels, &[[1, 2, 2]], &backend).unwrap();
+            assert_eq!(emb.len(), out_dim);
+            assert!(emb.iter().all(|v| v.is_finite()));
+            assert!(ds.is_empty());
+        }
+
+        // 2. Qwen2.5-VL (patch=14, RMSNorm, SwiGLU, windowed attention, no pos_embed)
+        {
+            let patch_size = 14usize;
+            let patch_in = 3 * 2 * patch_size * patch_size;
+            let cfg = VisionConfig {
+                depth: 2,
+                hidden_size: h_dim,
+                intermediate_size: inter,
+                num_heads: 2,
+                in_channels: 3,
+                patch_size,
+                spatial_merge_size: merge,
+                temporal_patch_size: 2,
+                out_hidden_size: out_dim,
+                num_position_embeddings: 0,
+                rope_theta: 10000.0,
+                norm_is_rms: true,
+                use_quick_gelu: false,
+                window_size: 28, // 2x2 patches per window -> 4 windows on a 4x4 grid
+                fullatt_block_indexes: vec![1],
+                deepstack_visual_indexes: vec![],
+            };
+            let make_blk = || VisionBlock {
+                norm1_w: vec![1.0; h_dim],
+                norm1_b: vec![0.0; h_dim],
+                norm2_w: vec![1.0; h_dim],
+                norm2_b: vec![0.0; h_dim],
+                qkv: make_mat(3 * h_dim, h_dim, 0.02, &backend),
+                qkv_bias: vec![0.0; 3 * h_dim],
+                proj: make_mat(h_dim, h_dim, 0.02, &backend),
+                proj_bias: vec![0.0; h_dim],
+                mlp: VisionMlp::SwiGlu {
+                    gate: make_mat(inter, h_dim, 0.02, &backend),
+                    gate_bias: None,
+                    up: make_mat(inter, h_dim, 0.02, &backend),
+                    up_bias: None,
+                    down: make_mat(h_dim, inter, 0.02, &backend),
+                    down_bias: None,
+                },
+            };
+            let vis = QwenVisionModel {
+                config: cfg,
+                patch_embed_w: make_mat(h_dim, patch_in, 0.01, &backend),
+                patch_embed_b: vec![0.0; h_dim],
+                pos_embed: None,
+                inv_freq: vec![1.0],
+                blocks: vec![make_blk(), make_blk()],
+                merger: VisionPatchMerger {
+                    norm_w: vec![1.0; h_dim],
+                    norm_b: vec![0.0; h_dim],
+                    fc1: make_mat(h_dim * merge_sq, h_dim * merge_sq, 0.02, &backend),
+                    fc1_bias: vec![0.0; h_dim * merge_sq],
+                    fc2: make_mat(out_dim, h_dim * merge_sq, 0.02, &backend),
+                    fc2_bias: vec![0.0; out_dim],
+                    postshuffle_norm: false,
+                },
+                deepstack_mergers: vec![],
+            };
+            let pixels = vec![0.1f32; 16 * patch_in];
+            let (emb, ds) = vis.encode_with_deepstack(&pixels, &[[1, 4, 4]], &backend).unwrap();
+            assert_eq!(emb.len(), 4 * out_dim);
+            assert!(emb.iter().all(|v| v.is_finite()));
+            assert!(ds.is_empty());
+        }
+
+        // 3. Qwen3-VL (patch=16, LayerNorm, GELU, pos_embed, DeepStack postshuffle merger)
+        {
+            let patch_size = 16usize;
+            let patch_in = 3 * 2 * patch_size * patch_size;
+            let cfg = VisionConfig {
+                depth: 2,
+                hidden_size: h_dim,
+                intermediate_size: inter,
+                num_heads: 2,
+                in_channels: 3,
+                patch_size,
+                spatial_merge_size: merge,
+                temporal_patch_size: 2,
+                out_hidden_size: out_dim,
+                num_position_embeddings: 4,
+                rope_theta: 10000.0,
+                norm_is_rms: false,
+                use_quick_gelu: false,
+                window_size: 0,
+                fullatt_block_indexes: vec![],
+                deepstack_visual_indexes: vec![0],
+            };
+            let make_blk = || VisionBlock {
+                norm1_w: vec![1.0; h_dim],
+                norm1_b: vec![0.0; h_dim],
+                norm2_w: vec![1.0; h_dim],
+                norm2_b: vec![0.0; h_dim],
+                qkv: make_mat(3 * h_dim, h_dim, 0.02, &backend),
+                qkv_bias: vec![0.0; 3 * h_dim],
+                proj: make_mat(h_dim, h_dim, 0.02, &backend),
+                proj_bias: vec![0.0; h_dim],
+                mlp: VisionMlp::Standard {
+                    fc1: make_mat(inter, h_dim, 0.02, &backend),
+                    fc1_bias: vec![0.0; inter],
+                    fc2: make_mat(h_dim, inter, 0.02, &backend),
+                    fc2_bias: vec![0.0; h_dim],
+                },
+            };
+            let vis = QwenVisionModel {
+                config: cfg,
+                patch_embed_w: make_mat(h_dim, patch_in, 0.01, &backend),
+                patch_embed_b: vec![0.0; h_dim],
+                pos_embed: Some(vec![0.01; 4 * h_dim]),
+                inv_freq: vec![1.0],
+                blocks: vec![make_blk(), make_blk()],
+                merger: VisionPatchMerger {
+                    norm_w: vec![1.0; h_dim],
+                    norm_b: vec![0.0; h_dim],
+                    fc1: make_mat(h_dim * merge_sq, h_dim * merge_sq, 0.02, &backend),
+                    fc1_bias: vec![0.0; h_dim * merge_sq],
+                    fc2: make_mat(out_dim, h_dim * merge_sq, 0.02, &backend),
+                    fc2_bias: vec![0.0; out_dim],
+                    postshuffle_norm: false,
+                },
+                deepstack_mergers: vec![(
+                    0,
+                    VisionPatchMerger {
+                        norm_w: vec![1.0; h_dim * merge_sq],
+                        norm_b: vec![0.0; h_dim * merge_sq],
+                        fc1: make_mat(h_dim * merge_sq, h_dim * merge_sq, 0.02, &backend),
+                        fc1_bias: vec![0.0; h_dim * merge_sq],
+                        fc2: make_mat(out_dim, h_dim * merge_sq, 0.02, &backend),
+                        fc2_bias: vec![0.0; out_dim],
+                        postshuffle_norm: true,
+                    },
+                )],
+            };
+            let pixels = vec![0.1f32; 4 * patch_in];
+            let (emb, ds) = vis.encode_with_deepstack(&pixels, &[[1, 2, 2]], &backend).unwrap();
+            assert_eq!(emb.len(), out_dim);
+            assert_eq!(ds.len(), 1);
+            assert_eq!(ds[0].len(), out_dim);
+            assert!(ds[0].iter().all(|v| v.is_finite()));
+        }
+    }
 }

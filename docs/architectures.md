@@ -36,7 +36,7 @@ Any Hugging Face repo or local `.gguf` / SafeTensors checkpoint matching one of 
 | **Qwen3.5 & Qwen3.6 Dense** (`qwen3_5` / `qwen35`) | Qwen3.5 / Qwen3.6 Dense (`0.8B`, `2B`, `4B`, `9B`, `27B`) | `qwen3.5-9b` | SafeTensors & GGUF |
 | **Qwen3.5, Qwen3.6 & Qwen3-Next MoE** (`qwen3_5_moe`, `qwen3_next` / `qwen35moe`, `qwen3next`) | Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, 122B-A10B, 397B-A17B, Qwen3-Next-80B-A3B | `qwen3.5-35b-a3b` | SafeTensors & GGUF; fused CUDA MoE + `--cpu-moe` / auto VRAM spill |
 | **Qwen3.8 & Qwen4** (`qwen4_exp`, `qwen4_moe` / `qwen4exp`) | **Qwen4-35B-A3B** (e.g. `unsloth/Qwen4-35B-A3B-GGUF` split GGUF), **Qwen3.8-Flash-Next** | `qwen4-35b-a3b` (`qwen4`, `4-35b-a3b`, `qwen4-moe`) | SafeTensors & GGUF; single-stream GPU-resident **CUDA**, zero-copy CPU mmap PLE, auto VRAM spill, embedded `blk.40` MTP |
-| **Multimodal Vision (`--image`, `--mmproj`)** | Qwen3.5-VL, Qwen3.6-VL, Qwen3.8-VL, Qwen4-VL | Auto-attaches companion `mmproj` | Pure-Rust JPEG/PNG/BMP/PPM ViT + 3D mRoPE |
+| **Multimodal Vision (`--image`, `--mmproj`)** | **Qwen2-VL**, **Qwen2.5-VL**, **Qwen3-VL** (Dense & MoE, DeepStack), **Qwen3.5-VL**, **Qwen3.6-VL**, **Qwen3.8-VL**, **Qwen4-VL** | Auto-attaches companion `mmproj` | Pure-Rust JPEG/PNG/BMP/PPM ViT (patch-14/16, windowed SwiGLU, DeepStack, 3D mRoPE) |
 | **MTP Speculative Decoding (`--mtp K`)** | Qwen3 / Qwen3.5 (`--mtp-model`) & Qwen4 (`blk.40` embedded `nextn`) | `--mtp K` | Lossless `K+1` verification with recurrent DeltaNet/PLE rollback |
 
 ---
@@ -137,10 +137,13 @@ Selected layers (`ple_layer_ids`) inject token n-gram context directly into the 
 ## 5. Multimodal Vision (ViT + 3D mRoPE) & MTP Speculative Decoding
 
 ### Vision Encoder (`src/model/vision.rs`)
-- Pure-Rust image decoding (JPEG baseline/progressive, PNG, BMP, PPM) and patchification (`patch_size=16`, `temporal_patch_size=2`, `spatial_merge_size=2`).
-- Bilinearly interpolated 2D learned positional embeddings (`pos_embed`), 2D rotary embeddings, multi-head self-attention, GELU MLP, and `2×2` spatial patch merger projecting into text `hidden_size`.
+- Pure-Rust image decoding (JPEG baseline/progressive, PNG, BMP, PPM) and patchification (`patch_size=14` for Qwen2/2.5-VL, `patch_size=16` for Qwen3/3.5/3.6/3.8/4-VL; `temporal_patch_size=2`, `spatial_merge_size=2`).
+- Supports all Qwen VL ViT variants in both SafeTensors and `llama.cpp` `mmproj-*.gguf`:
+  - **Qwen2-VL**: LayerNorm, QuickGELU MLP, pure 2D RoPE.
+  - **Qwen2.5-VL**: RMSNorm, SwiGLU MLP, pure 2D RoPE, and windowed attention (`window_size=112`, `fullatt_block_indexes` / `n_wa_pattern`).
+  - **Qwen3-VL** (Dense & MoE): LayerNorm, GELU MLP, bilinearly interpolated learned `pos_embed`, 2D RoPE, and **DeepStack** intermediate ViT taps injected into early decoder layers.
+  - **Qwen3.5-VL / Qwen3.6-VL / Qwen3.8-VL / Qwen4-VL**: LayerNorm, GELU MLP, learned `pos_embed`, 2D RoPE, `2×2` spatial patch merger.
 - Scatters visual tokens into `<|vision_start|> ... <|vision_end|>` spans and computes 3D `[T, H, W]` mRoPE coordinates matching HuggingFace `get_rope_index`.
-- Supports embedded SafeTensors vision weights and sidecar `--mmproj` (`mmproj-*.gguf`, `.safetensors`, or directory).
 
 ### Lossless MTP Speculative Decoding (`src/model/mtp.rs`, `src/model/generate.rs`)
 - Implements Qwen3 / Qwen3.5 / Qwen4 Multi-Token Prediction drafters (`pre_fc_norm_embedding`, `pre_fc_norm_hidden`, `fc`, transformer block(s), final `norm`, shared `lm_head`).
