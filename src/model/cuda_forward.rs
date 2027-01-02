@@ -401,15 +401,12 @@ impl QwenModel {
     /// Single-stream GPU-resident Qwen4 core forward pass.
     /// Writes final mixed hidden states `[seq_len, hidden_size]` into `SCRATCH_PLE_ALL`
     /// and preserves the pre-final-mixer 4-stream residual `[seq_len, hc * hidden_size]` in `SCRATCH_H`.
-    pub(crate) fn launch_cuda_qwen4_core(
+    pub(crate) fn launch_cuda_qwen4_core<'a>(
         &self,
-        sess: &mut CudaSession<'_>,
+        cu: &'a crate::backend::cuda::CudaBackend,
         input_ids: &[u32],
         cache: &mut QwenCache,
-    ) -> Result<()> {
-        let Backend::Cuda(cu) = &self.backend else {
-            return Err(Error::Backend("expected CUDA backend".into()));
-        };
+    ) -> Result<CudaSession<'a>> {
         let cfg = &self.config;
         let seq_len = input_ids.len();
         let past_len = cache.seq_len;
@@ -436,19 +433,6 @@ impl QwenModel {
             _ => unreachable!(),
         };
 
-        let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hc_hidden * 4)?;
-        let normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hc_hidden * 4)?;
-        let tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * hc_lr.max(h_dim) * 4)?;
-        let mix_w_ptr = sess.ensure_slot(SCRATCH_VIS_BIDS, seq_len * hc_hidden * 4)?;
-        let mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
-        let inj_ptr = sess.ensure_slot(SCRATCH_PLE_TOK, seq_len * hc_count * 4)?;
-        let ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * h_dim * 4)?;
-
-        // 1. Token embeddings -> expand across hc_count residual streams on GPU
-        let embeds = self.embed_tokens.lookup(input_ids);
-        sess.htod_f32(mixed_ptr, &embeds)?;
-        sess.hc_expand(mixed_ptr, h_ptr, seq_len, hc_count, h_dim)?;
-
         // One shared `ones` buffer for MoE top-k softmax (reused across all 40 layers)
         let moe_ones_buf = if cfg.num_experts > 0 {
             Some(cu.create_buffer_f32(&vec![1.0f32; cfg.num_experts])?)
@@ -456,11 +440,42 @@ impl QwenModel {
             None
         };
 
+        let mut sess = cu.begin_session()?;
+        let mut h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hc_hidden * 4)?;
+        let mut normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hc_hidden * 4)?;
+        let mut tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * hc_lr.max(h_dim) * 4)?;
+        let mut mix_w_ptr = sess.ensure_slot(SCRATCH_VIS_BIDS, seq_len * hc_hidden * 4)?;
+        let mut mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
+        let mut inj_ptr = sess.ensure_slot(SCRATCH_PLE_TOK, seq_len * hc_count * 4)?;
+        let mut ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * h_dim * 4)?;
+
+        // 1. Token embeddings -> expand across hc_count residual streams on GPU
+        let embeds = self.embed_tokens.lookup(input_ids);
+        sess.htod_f32(mixed_ptr, &embeds)?;
+        sess.hc_expand(mixed_ptr, h_ptr, seq_len, hc_count, h_dim)?;
+
+        let cpu_backend = Backend::Cpu {
+            num_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        };
+
         for (l, layer) in self.layers.iter().enumerate() {
-            // Optional Qwen4 PLE (typically only 1 layer out of 40)
+            // Optional Qwen4 PLE (typically only 1 layer out of 40):
+            // release `sess` before calling `run_ple_pub` so `ple.key_proj`/`value_proj` can
+            // safely lock `cu` without deadlocking, then re-acquire and restore `h_ptr`.
             if let Some(ple) = &layer.ple {
                 let mut h_host = sess.dtoh_f32(h_ptr, seq_len * hc_hidden)?;
+                drop(sess);
                 self.run_ple_pub(ple, &mut h_host, input_ids, &mut cache.layers[l], seq_len);
+                sess = cu.begin_session()?;
+                h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hc_hidden * 4)?;
+                normed_ptr = sess.ensure_slot(SCRATCH_NORMED, seq_len * hc_hidden * 4)?;
+                tmp_ptr = sess.ensure_slot(SCRATCH_TMP, seq_len * hc_lr.max(h_dim) * 4)?;
+                mix_w_ptr = sess.ensure_slot(SCRATCH_VIS_BIDS, seq_len * hc_hidden * 4)?;
+                mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
+                inj_ptr = sess.ensure_slot(SCRATCH_PLE_TOK, seq_len * hc_count * 4)?;
+                ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * h_dim * 4)?;
                 sess.htod_f32(h_ptr, &h_host)?;
             }
 
@@ -470,7 +485,8 @@ impl QwenModel {
                 .as_ref()
                 .ok_or_else(|| Error::Backend("Qwen4 layer missing attn_hc".into()))?;
             self.run_hc_cuda(
-                sess, attn_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr, seq_len,
+                &mut sess, attn_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr,
+                seq_len,
             )?;
 
             match &layer.mixer {
@@ -620,7 +636,8 @@ impl QwenModel {
                 .as_ref()
                 .ok_or_else(|| Error::Backend("Qwen4 layer missing mlp_hc".into()))?;
             self.run_hc_cuda(
-                sess, mlp_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr, seq_len,
+                &mut sess, mlp_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr,
+                seq_len,
             )?;
 
             match &layer.ffn {
@@ -718,52 +735,107 @@ impl QwenModel {
                         false
                     };
 
-                    if gpu_routed_done {
-                        if let Some(shared) = &moe.shared_expert {
-                            let sh_act_ptr = sess.ensure_slot(
-                                SCRATCH_MLP_ACT,
-                                seq_len * cfg.shared_expert_intermediate_size * 4,
-                            )?;
-                            let sh_out_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * h_dim * 4)?;
-                            sess.mlp_gate_up_geglu(
-                                mixed_ptr,
-                                shared.gate_proj.cuda_desc().unwrap(),
-                                shared.up_proj.cuda_desc().unwrap(),
-                                sh_act_ptr,
-                                seq_len,
-                                true,
-                            )?;
-                            sess.linear(
-                                sh_act_ptr,
-                                shared.down_proj.cuda_desc().unwrap(),
-                                sh_out_ptr,
-                                seq_len,
-                            )?;
-                            if let Some(sh_gate) = &moe.shared_expert_gate {
-                                let sh_g_ptr = sess.ensure_slot(SCRATCH_MOE_SCORES, seq_len * 4)?;
-                                sess.linear(
-                                    mixed_ptr,
-                                    sh_gate.cuda_desc().unwrap(),
-                                    sh_g_ptr,
-                                    seq_len,
-                                )?;
-                                sess.mul_sigmoid_add(
-                                    ff_out_ptr, sh_out_ptr, sh_g_ptr, seq_len, h_dim,
-                                )?;
-                            } else {
-                                sess.residual_add(
-                                    ff_out_ptr,
-                                    ff_out_ptr,
-                                    sh_out_ptr,
-                                    seq_len * h_dim,
-                                )?;
-                            }
-                        }
-                    } else {
-                        // CPU-offloaded MoE layer (zero-copy mmap): only sync for offloaded layers
+                    if !gpu_routed_done {
+                        // CPU-offloaded MoE layer (zero-copy mmap): run router + top-k on GPU,
+                        // evaluate only the 8 routed experts on CPU (never re-locking `cu`),
+                        // then run the shared expert on GPU below.
+                        let ne = cfg.num_experts;
+                        let top_k = cfg.num_experts_per_tok;
+                        let scores_ptr = sess.ensure_slot(SCRATCH_MOE_SCORES, seq_len * ne * 4)?;
+                        let ids_ptr = sess.ensure_slot(SCRATCH_MOE_META, seq_len * top_k * 4)?;
+                        let wts_ptr = sess.ensure_slot(SCRATCH_MOE_X2, seq_len * top_k * 4)?;
+                        sess.linear(
+                            mixed_ptr,
+                            moe.router.cuda_desc().unwrap(),
+                            scores_ptr,
+                            seq_len,
+                        )?;
+                        sess.moe_topk_softmax(
+                            scores_ptr,
+                            moe_ones_buf.as_ref().unwrap().ptr(),
+                            ids_ptr,
+                            wts_ptr,
+                            seq_len,
+                            ne,
+                            top_k,
+                        )?;
                         let mixed_host = sess.dtoh_f32(mixed_ptr, seq_len * h_dim)?;
-                        let ff_host = self.run_ffn_pub(&layer.ffn, &mixed_host, seq_len);
-                        sess.htod_f32(ff_out_ptr, &ff_host)?;
+                        let ids_f32 = sess.dtoh_f32(ids_ptr, seq_len * top_k)?;
+                        let wts_host = sess.dtoh_f32(wts_ptr, seq_len * top_k)?;
+                        let mut acc = vec![0.0f32; seq_len * h_dim];
+                        for t in 0..seq_len {
+                            let xt = &mixed_host[t * h_dim..(t + 1) * h_dim];
+                            let ids_u32: Vec<u32> = ids_f32[t * top_k..(t + 1) * top_k]
+                                .iter()
+                                .map(|&v| v.to_bits())
+                                .collect();
+                            let wts = &wts_host[t * top_k..(t + 1) * top_k];
+                            let y = match &moe.gate_up {
+                                ExpertGateUp::Packed(gu) => cpu_backend.moe_top_k(
+                                    xt,
+                                    gu,
+                                    &moe.down_exps,
+                                    &ids_u32,
+                                    wts,
+                                    cfg.moe_intermediate_size,
+                                    true,
+                                ),
+                                ExpertGateUp::Separate { gate, up } => cpu_backend
+                                    .moe_top_k_separate(
+                                        xt,
+                                        gate,
+                                        up,
+                                        &moe.down_exps,
+                                        &ids_u32,
+                                        wts,
+                                        cfg.moe_intermediate_size,
+                                        true,
+                                    ),
+                            };
+                            acc[t * h_dim..(t + 1) * h_dim].copy_from_slice(&y);
+                        }
+                        sess.htod_f32(ff_out_ptr, &acc)?;
+                    }
+
+                    if let Some(shared) = &moe.shared_expert {
+                        let sh_act_ptr = sess.ensure_slot(
+                            SCRATCH_MLP_ACT,
+                            seq_len * cfg.shared_expert_intermediate_size * 4,
+                        )?;
+                        let sh_out_ptr = sess.ensure_slot(SCRATCH_MLP_UP, seq_len * h_dim * 4)?;
+                        sess.mlp_gate_up_geglu(
+                            mixed_ptr,
+                            shared.gate_proj.cuda_desc().unwrap(),
+                            shared.up_proj.cuda_desc().unwrap(),
+                            sh_act_ptr,
+                            seq_len,
+                            true,
+                        )?;
+                        sess.linear(
+                            sh_act_ptr,
+                            shared.down_proj.cuda_desc().unwrap(),
+                            sh_out_ptr,
+                            seq_len,
+                        )?;
+                        if let Some(sh_gate) = &moe.shared_expert_gate {
+                            let sh_g_ptr = sess.ensure_slot(SCRATCH_MOE_SCORES, seq_len * 4)?;
+                            sess.linear(
+                                mixed_ptr,
+                                sh_gate.cuda_desc().unwrap(),
+                                sh_g_ptr,
+                                seq_len,
+                            )?;
+                            sess.mul_sigmoid_add(
+                                ff_out_ptr, sh_out_ptr, sh_g_ptr, seq_len, h_dim,
+                            )?;
+                        } else {
+                            sess.residual_add(
+                                ff_out_ptr,
+                                ff_out_ptr,
+                                sh_out_ptr,
+                                seq_len * h_dim,
+                            )?;
+                        }
                     }
                 }
             }
@@ -775,9 +847,10 @@ impl QwenModel {
         // Final HC mixer collapses 4-stream residual -> [seq_len, h_dim] in `mixed_ptr` (`SCRATCH_PLE_ALL`)
         let final_hc = self.final_hc_mixer.as_ref().unwrap();
         self.run_hc_cuda(
-            sess, final_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr, seq_len,
+            &mut sess, final_hc, h_ptr, normed_ptr, tmp_ptr, mix_w_ptr, mixed_ptr, inj_ptr,
+            seq_len,
         )?;
-        Ok(())
+        Ok(sess)
     }
 
     pub(crate) fn forward_qwen4_cuda(
@@ -797,8 +870,7 @@ impl QwenModel {
             .cuda_desc()
             .ok_or_else(|| Error::Backend("lm_head missing CUDA buffer".into()))?;
 
-        let mut sess = cu.begin_session()?;
-        self.launch_cuda_qwen4_core(&mut sess, input_ids, cache)?;
+        let mut sess = self.launch_cuda_qwen4_core(cu, input_ids, cache)?;
         let mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
         let (src_ptr, logits_m) = if all_logits {
             (mixed_ptr, seq_len)
@@ -829,8 +901,7 @@ impl QwenModel {
             .cuda_desc()
             .ok_or_else(|| Error::Backend("lm_head missing CUDA buffer".into()))?;
 
-        let mut sess = cu.begin_session()?;
-        self.launch_cuda_qwen4_core(&mut sess, input_ids, cache)?;
+        let mut sess = self.launch_cuda_qwen4_core(cu, input_ids, cache)?;
         let mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
         let last_ptr = mixed_ptr + ((seq_len - 1) * h_dim * 4) as u64;
         let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, vocab * 4)?;
@@ -859,8 +930,7 @@ impl QwenModel {
             .cuda_desc()
             .ok_or_else(|| Error::Backend("lm_head missing CUDA buffer".into()))?;
 
-        let mut sess = cu.begin_session()?;
-        self.launch_cuda_qwen4_core(&mut sess, input_ids, cache)?;
+        let mut sess = self.launch_cuda_qwen4_core(cu, input_ids, cache)?;
         let h_ptr = sess.ensure_slot(SCRATCH_H, seq_len * hc_hidden * 4)?;
         let mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
         let logits_ptr = sess.ensure_slot(SCRATCH_LOGITS, seq_len * vocab * 4)?;
