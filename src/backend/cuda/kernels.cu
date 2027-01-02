@@ -4123,6 +4123,7 @@ __global__ void deltanet_recurrence_norm_f32(
     __shared__ float sm_q[256];
     __shared__ float sm_k[256];
     __shared__ float sm_warp[8];
+    __shared__ float sm_bcast;
 
     unsigned int key_dim = num_k_heads * head_k_dim;
     unsigned int value_dim = num_v_heads * head_v_dim;
@@ -4151,10 +4152,11 @@ __global__ void deltanet_recurrence_norm_f32(
         if (wid == 0u) {
             float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
             tot = warp_sum(tot);
-            if (lane == 0u) sm_warp[0] = rsqrtf(tot + 1e-6f) * q_scale;
+            if (lane == 0u) sm_bcast = rsqrtf(tot + 1e-6f) * q_scale;
         }
         __syncthreads();
-        float inv_q = sm_warp[0];
+        float inv_q = sm_bcast;
+        __syncthreads();
 
         // L2 norm K
         float sk = warp_sum(kv * kv);
@@ -4163,10 +4165,10 @@ __global__ void deltanet_recurrence_norm_f32(
         if (wid == 0u) {
             float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
             tot = warp_sum(tot);
-            if (lane == 0u) sm_warp[0] = rsqrtf(tot + 1e-6f);
+            if (lane == 0u) sm_bcast = rsqrtf(tot + 1e-6f);
         }
         __syncthreads();
-        float inv_k = sm_warp[0];
+        float inv_k = sm_bcast;
 
         if (vi < head_k_dim) {
             sm_q[vi] *= inv_q;
@@ -4204,10 +4206,10 @@ __global__ void deltanet_recurrence_norm_f32(
         if (wid == 0u) {
             float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
             tot = warp_sum(tot);
-            if (lane == 0u) sm_warp[0] = rsqrtf(tot / (float)head_v_dim + eps);
+            if (lane == 0u) sm_bcast = rsqrtf(tot / (float)head_v_dim + eps);
         }
         __syncthreads();
-        float inv_rms = sm_warp[0];
+        float inv_rms = sm_bcast;
 
         size_t out_idx = ((size_t)t * num_v_heads + vh) * head_v_dim + vi;
         float zv = z[out_idx];
