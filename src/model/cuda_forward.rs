@@ -333,6 +333,9 @@ impl QwenModel {
     /// Returns `true` if this Qwen4 (`Qwen4Exp`) model can run in the single-stream GPU-resident
     /// CUDA forward path (HC, DeltaNet, Full/QSA Attention, and GPU MoE all on GPU).
     pub(crate) fn can_use_qwen4_cuda_session(&self, cache: &QwenCache) -> bool {
+        if std::env::var_os("QW3N_NO_QWEN4_CUDA").is_some() {
+            return false;
+        }
         let cfg = &self.config;
         matches!(self.backend, Backend::Cuda(_))
             && cfg.arch == QwenArch::Qwen4Exp
@@ -436,6 +439,7 @@ impl QwenModel {
         let mut mixed_ptr = sess.ensure_slot(SCRATCH_PLE_ALL, seq_len * h_dim * 4)?;
         let mut inj_ptr = sess.ensure_slot(SCRATCH_PLE_TOK, seq_len * hc_count * 4)?;
         let mut ff_out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, seq_len * h_dim * 4)?;
+        let debug_parity = std::env::var_os("QW3N_QWEN4_PARITY").is_some() && past_len == 0;
 
         // 1. Token embeddings -> expand across hc_count residual streams on GPU
         let embeds = self.embed_tokens.lookup(input_ids);
@@ -830,6 +834,25 @@ impl QwenModel {
 
             // Inject FFN output back into 4-stream HC residual
             sess.hc_inject_residual(h_ptr, ff_out_ptr, inj_ptr, seq_len, hc_count, h_dim)?;
+            if debug_parity && (l <= 4 || l == 37 || l == 38 || l == 39) {
+                let h_dbg = sess.dtoh_f32(h_ptr, seq_len * hc_hidden)?;
+                let mut amax = 0.0f32;
+                let mut sum2 = 0.0f64;
+                let mut nans = 0usize;
+                for &v in &h_dbg {
+                    if !v.is_finite() {
+                        nans += 1;
+                    } else {
+                        amax = amax.max(v.abs());
+                        sum2 += (v as f64) * (v as f64);
+                    }
+                }
+                let rms = (sum2 / h_dbg.len().max(1) as f64).sqrt();
+                eprintln!(
+                    "[qwen4-cuda L{l:02}] h rms={rms:.5} max={amax:.5} nans={nans} first3=[{:.5}, {:.5}, {:.5}]",
+                    h_dbg[0], h_dbg[1], h_dbg[2]
+                );
+            }
         }
 
         // Final HC mixer collapses 4-stream residual -> [seq_len, h_dim] in `mixed_ptr` (`SCRATCH_PLE_ALL`)

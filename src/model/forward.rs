@@ -524,6 +524,22 @@ impl QwenModel {
                     *dst += src;
                 }
             }
+            if past_len == 0
+                && (l <= 4 || l == 37 || l == 38 || l == 39)
+                && std::env::var_os("QW3N_QWEN4_PARITY").is_some()
+            {
+                let mut amax = 0.0f32;
+                let mut sum2 = 0.0f64;
+                for &v in &hidden {
+                    amax = amax.max(v.abs());
+                    sum2 += (v as f64) * (v as f64);
+                }
+                let rms = (sum2 / hidden.len().max(1) as f64).sqrt();
+                eprintln!(
+                    "[qwen4-ref  L{l:02}] h rms={rms:.5} max={amax:.5} first3=[{:.5}, {:.5}, {:.5}]",
+                    hidden[0], hidden[1], hidden[2]
+                );
+            }
         }
 
         cache.seq_len += seq_len;
