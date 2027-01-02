@@ -20,14 +20,16 @@ use crate::backend::WeightMatrix;
 use crate::error::Result;
 use crate::model::cache::{KvCacheType, LayerCache};
 use crate::model::config::LayerType;
-use crate::model::{DecoderLayer, GpuVec, QwenModel, TokenMixer};
+use crate::model::forward::inject_hc_residual;
+use crate::model::{DecoderLayer, GpuVec, HyperConnectionLayer, QwenModel, TokenMixer};
 
 pub struct QwenMtpDrafter {
     pub pre_fc_norm_embedding: Vec<f32>, // pre-shifted (+1 if zero-centered)
     pub pre_fc_norm_hidden: Vec<f32>,    // pre-shifted (+1 if zero-centered)
     pub fc: WeightMatrix,                // [hidden, 2 * hidden]
     pub layers: Vec<DecoderLayer>,
-    pub norm: Vec<f32>,                  // pre-shifted (+1 if zero-centered)
+    pub norm: Vec<f32>,                  // pre-shifted (+1 if zero-centered); empty for Qwen4 HC MTP
+    pub hc_head: Option<HyperConnectionLayer>, // Qwen4 `blk.{n}.nextn.hc_head_*`
 }
 
 pub struct MtpCache {
@@ -115,6 +117,58 @@ impl QwenModel {
         let emb_norm = self
             .backend
             .rmsnorm(&emb, Some(&mtp.pre_fc_norm_embedding), 1, h_dim, eps);
+
+        let pos_3d = [[pos, pos, pos]];
+        if let Some(hc_head) = &mtp.hc_head {
+            // Qwen4 `blk.{n}.nextn` MTP block operating on the `hc_count * h_dim` residual stream
+            let hc_count = cfg.hc_count;
+            let hc_hidden = hc_count * h_dim;
+            let hid_norm = self.backend.rmsnorm(
+                prev_hidden,
+                Some(&mtp.pre_fc_norm_hidden),
+                1,
+                hc_hidden,
+                eps,
+            );
+            let mut eh_in = Vec::with_capacity(hc_count * 2 * h_dim);
+            for s in 0..hc_count {
+                eh_in.extend_from_slice(&emb_norm);
+                eh_in.extend_from_slice(&hid_norm[s * h_dim..(s + 1) * h_dim]);
+            }
+            let mut res_hc = self.backend.linear(&eh_in, &mtp.fc, None, hc_count);
+
+            for (l, layer) in mtp.layers.iter().enumerate() {
+                let lcache = &mut mtp_cache.layers[l];
+                let attn_hc = layer.attn_hc.as_ref().unwrap();
+                let (mixed, inj) = self.run_hc_pub(attn_hc, &res_hc, 1);
+                let sub_out = match &layer.mixer {
+                    TokenMixer::FullAttn(attn) => self.run_full_attention_with_pos(
+                        attn,
+                        &mixed,
+                        lcache,
+                        1,
+                        mtp_cache.seq_len,
+                        &pos_3d,
+                        &[],
+                    ),
+                    TokenMixer::LinearAttn(lin) => {
+                        self.run_gated_deltanet_pub(lin, &mixed, lcache, 1)
+                    }
+                };
+                inject_hc_residual(&mut res_hc, &sub_out, &inj, 1, hc_count, h_dim);
+
+                let mlp_hc = layer.mlp_hc.as_ref().unwrap();
+                let (mixed2, inj2) = self.run_hc_pub(mlp_hc, &res_hc, 1);
+                let ffn_out = self.run_ffn_pub(&layer.ffn, &mixed2, 1);
+                inject_hc_residual(&mut res_hc, &ffn_out, &inj2, 1, hc_count, h_dim);
+            }
+            mtp_cache.seq_len += 1;
+
+            let (head_mix, _) = self.run_hc_pub(hc_head, &res_hc, 1);
+            let next_tok = self.backend.argmax_linear(&head_mix, &self.lm_head);
+            return Ok((next_tok, res_hc));
+        }
+
         let hid_norm = self
             .backend
             .rmsnorm(prev_hidden, Some(&mtp.pre_fc_norm_hidden), 1, h_dim, eps);
@@ -125,7 +179,6 @@ impl QwenModel {
 
         let mut h = self.backend.linear(&concat, &mtp.fc, None, 1);
 
-        let pos_3d = [[pos, pos, pos]];
         for (l, layer) in mtp.layers.iter().enumerate() {
             let lcache = &mut mtp_cache.layers[l];
             let norm_w = &layer.input_layernorm.as_ref().unwrap().host;

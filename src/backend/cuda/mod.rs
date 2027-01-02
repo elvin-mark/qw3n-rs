@@ -100,9 +100,22 @@ pub struct CudaBackend {
     pub(super) fn_moe_gate_up_geglu: CUfunction,
     pub(super) fn_moe_gate_up_geglu_q4_0_smem: CUfunction,
     pub(super) fn_moe_gate_up_geglu_dp4a: CUfunction,
+    pub(super) fn_moe_gate_up_sep_geglu: CUfunction,
+    pub(super) fn_moe_gate_up_sep_geglu_dp4a: CUfunction,
     pub(super) fn_moe_down_reduce: CUfunction,
     pub(super) fn_moe_down_reduce_q4_0_smem: CUfunction,
     pub(super) fn_moe_down_reduce_dp4a: CUfunction,
+    pub(super) fn_mul_sigmoid_add: CUfunction,
+    pub(super) fn_hc_expand: CUfunction,
+    pub(super) fn_grouped_rmsnorm: CUfunction,
+    pub(super) fn_silu_scale_inplace: CUfunction,
+    pub(super) fn_hc_mix_mean: CUfunction,
+    pub(super) fn_hc_inject_residual: CUfunction,
+    pub(super) fn_split_q_gate: CUfunction,
+    pub(super) fn_mul_sigmoid_inplace: CUfunction,
+    pub(super) fn_partial_rope_inplace: CUfunction,
+    pub(super) fn_deltanet_conv1d_silu: CUfunction,
+    pub(super) fn_deltanet_recurrence_norm: CUfunction,
     pub(super) fn_rope_inplace: CUfunction,
     pub(super) fn_gqa_attn: CUfunction,
     pub(super) fn_gqa_attn_q8_0: CUfunction,
@@ -213,9 +226,22 @@ impl CudaBackend {
             let fn_moe_gate_up_geglu = get_fn("moe_gate_up_geglu_quant")?;
             let fn_moe_gate_up_geglu_q4_0_smem = get_fn("moe_gate_up_geglu_q4_0_smem")?;
             let fn_moe_gate_up_geglu_dp4a = get_fn("moe_gate_up_geglu_dp4a")?;
+            let fn_moe_gate_up_sep_geglu = get_fn("moe_gate_up_sep_geglu_quant")?;
+            let fn_moe_gate_up_sep_geglu_dp4a = get_fn("moe_gate_up_sep_geglu_dp4a")?;
             let fn_moe_down_reduce = get_fn("moe_down_reduce_quant")?;
             let fn_moe_down_reduce_q4_0_smem = get_fn("moe_down_reduce_q4_0_smem")?;
             let fn_moe_down_reduce_dp4a = get_fn("moe_down_reduce_dp4a")?;
+            let fn_mul_sigmoid_add = get_fn("mul_sigmoid_add_f32")?;
+            let fn_hc_expand = get_fn("hc_expand_f32")?;
+            let fn_grouped_rmsnorm = get_fn("grouped_rmsnorm_f32")?;
+            let fn_silu_scale_inplace = get_fn("silu_scale_inplace_f32")?;
+            let fn_hc_mix_mean = get_fn("hc_mix_mean_f32")?;
+            let fn_hc_inject_residual = get_fn("hc_inject_residual_f32")?;
+            let fn_split_q_gate = get_fn("split_q_gate_f32")?;
+            let fn_mul_sigmoid_inplace = get_fn("mul_sigmoid_inplace_f32")?;
+            let fn_partial_rope_inplace = get_fn("partial_rope_inplace_f32")?;
+            let fn_deltanet_conv1d_silu = get_fn("deltanet_conv1d_silu_f32")?;
+            let fn_deltanet_recurrence_norm = get_fn("deltanet_recurrence_norm_f32")?;
             let fn_rope_inplace = get_fn("rope_inplace_f32")?;
             let fn_gqa_attn = get_fn("gqa_attn_f32")?;
             let fn_gqa_attn_q8_0 = get_fn("gqa_attn_q8_0")?;
@@ -293,9 +319,22 @@ impl CudaBackend {
                 fn_moe_gate_up_geglu,
                 fn_moe_gate_up_geglu_q4_0_smem,
                 fn_moe_gate_up_geglu_dp4a,
+                fn_moe_gate_up_sep_geglu,
+                fn_moe_gate_up_sep_geglu_dp4a,
                 fn_moe_down_reduce,
                 fn_moe_down_reduce_q4_0_smem,
                 fn_moe_down_reduce_dp4a,
+                fn_mul_sigmoid_add,
+                fn_hc_expand,
+                fn_grouped_rmsnorm,
+                fn_silu_scale_inplace,
+                fn_hc_mix_mean,
+                fn_hc_inject_residual,
+                fn_split_q_gate,
+                fn_mul_sigmoid_inplace,
+                fn_partial_rope_inplace,
+                fn_deltanet_conv1d_silu,
+                fn_deltanet_recurrence_norm,
                 fn_rope_inplace,
                 fn_gqa_attn,
                 fn_gqa_attn_q8_0,
@@ -839,6 +878,83 @@ impl CudaBackend {
             gu_qtype,
             gu_row_bytes,
             gu_expert_stride,
+            dn_buf,
+            dn_qtype,
+            dn_row_bytes,
+            dn_expert_stride,
+            ids_ptr,
+            wts_ptr,
+            act_ptr,
+            out_ptr,
+            1,
+            top_k,
+            hidden,
+            moe_inter,
+            is_silu,
+        )?;
+        sess.dtoh_f32(out_ptr, hidden)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k_separate_quantized_resident(
+        &self,
+        x_tok: &[f32],
+        gate_buf: &CudaBuffer,
+        gate_qtype: u32,
+        gate_row_bytes: usize,
+        gate_expert_stride: usize,
+        up_buf: &CudaBuffer,
+        up_qtype: u32,
+        up_row_bytes: usize,
+        up_expert_stride: usize,
+        dn_buf: &CudaBuffer,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_expert_stride: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<Vec<f32>> {
+        let top_k = expert_ids.len();
+        let mut sess = self.begin_session()?;
+        let x_ptr = sess.ensure_slot(SCRATCH_H, hidden * 4)?;
+        let meta_ptr = sess.ensure_slot(SCRATCH_MOE_META, (top_k * 8).max(64))?;
+        let act_ptr = sess.ensure_slot(SCRATCH_MLP_ACT, top_k * moe_inter * 4)?;
+        let out_ptr = sess.ensure_slot(SCRATCH_FF_OUT, hidden * 4)?;
+
+        let ids_ptr = meta_ptr;
+        let wts_ptr = meta_ptr + (top_k * 4) as u64;
+        sess.htod_f32(x_ptr, x_tok)?;
+        unsafe {
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(
+                    ids_ptr,
+                    expert_ids.as_ptr() as *const c_void,
+                    top_k * 4,
+                ),
+                "cuMemcpyHtoD_v2(moe_ids)",
+            )?;
+            check_cu(
+                (self.fns.cuMemcpyHtoD_v2)(
+                    wts_ptr,
+                    expert_weights.as_ptr() as *const c_void,
+                    top_k * 4,
+                ),
+                "cuMemcpyHtoD_v2(moe_wts)",
+            )?;
+        }
+        sess.moe_experts_separate_batched(
+            x_ptr,
+            gate_buf,
+            gate_qtype,
+            gate_row_bytes,
+            gate_expert_stride,
+            up_buf,
+            up_qtype,
+            up_row_bytes,
+            up_expert_stride,
             dn_buf,
             dn_qtype,
             dn_row_bytes,

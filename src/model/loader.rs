@@ -201,7 +201,10 @@ fn load_st_hc(
     use_combine: bool,
     backend: &Backend,
 ) -> Result<HyperConnectionLayer> {
-    let hc_norm = load_st_norm(st, &format!("{prefix}.hc_norm.weight"), true)?;
+    let hc_norm = GpuVec::new(
+        load_st_norm(st, &format!("{prefix}.hc_norm.weight"), true)?,
+        backend,
+    )?;
     let input_mix_weight_down =
         load_st_matrix(st, &format!("{prefix}.input_mix_weight_down.weight"), backend)?;
     let input_mix_weight_up =
@@ -467,11 +470,15 @@ fn load_from_safetensors(
                 let in_proj_z = load_st_matrix(st, &format!("{ap}.in_proj_z.weight"), &backend)?;
                 let in_proj_b = load_st_matrix(st, &format!("{ap}.in_proj_b.weight"), &backend)?;
                 let in_proj_a = load_st_matrix(st, &format!("{ap}.in_proj_a.weight"), &backend)?;
-                let conv1d_weight = load_st_f32(st, &format!("{ap}.conv1d.weight"))?;
-                let dt_bias = load_st_f32(st, &format!("{ap}.dt_bias"))?;
-                let a_log = load_st_f32(st, &format!("{ap}.A_log"))?;
+                let conv1d_weight = GpuVec::new(
+                    load_st_f32(st, &format!("{ap}.conv1d.weight"))?,
+                    &backend,
+                )?;
+                let dt_bias = GpuVec::new(load_st_f32(st, &format!("{ap}.dt_bias"))?, &backend)?;
+                let a_log = GpuVec::new(load_st_f32(st, &format!("{ap}.A_log"))?, &backend)?;
                 // Note: RMSNormGated uses 1-centered weight (NOT +1 shifted)
-                let norm_weight = load_st_f32(st, &format!("{ap}.norm.weight"))?;
+                let norm_weight =
+                    GpuVec::new(load_st_f32(st, &format!("{ap}.norm.weight"))?, &backend)?;
                 let out_proj = load_st_matrix(st, &format!("{ap}.out_proj.weight"), &backend)?;
                 TokenMixer::LinearAttn(LinearAttnLayer {
                     in_proj_qkv,
@@ -742,7 +749,7 @@ fn load_gguf_hc(
     backend: &Backend,
 ) -> Result<HyperConnectionLayer> {
     // llama.cpp GGUF converter already folds `(1 + w)` into HC RMSNorm weights.
-    let hc_norm = load_gguf_f32(gguf, norm_name)?;
+    let hc_norm = GpuVec::new(load_gguf_f32(gguf, norm_name)?, backend)?;
     let input_mix_weight_up = load_gguf_matrix(gguf, up_name, backend)?;
     let (input_mix_weight_down, block_inject_weight) =
         if let Some(di_name) = down_inject_name.filter(|n| gguf.contains(n)) {
@@ -989,14 +996,22 @@ fn load_from_gguf(
                         load_gguf_matrix(gguf, &format!("{lp}.ssm_alpha.weight"), &backend)?,
                     )
                 };
-                let conv1d_weight = load_gguf_f32(gguf, &format!("{lp}.ssm_conv1d.weight"))?;
-                let dt_bias = load_gguf_f32(gguf, &format!("{lp}.ssm_dt.bias"))?;
+                let conv1d_weight = GpuVec::new(
+                    load_gguf_f32(gguf, &format!("{lp}.ssm_conv1d.weight"))?,
+                    &backend,
+                )?;
+                let dt_bias =
+                    GpuVec::new(load_gguf_f32(gguf, &format!("{lp}.ssm_dt.bias"))?, &backend)?;
                 // llama.cpp convert_hf_to_gguf.py stores `ssm_a = -exp(A_log)`; recover `A_log`.
-                let a_log = load_gguf_f32(gguf, &format!("{lp}.ssm_a"))?
+                let a_log_vec: Vec<f32> = load_gguf_f32(gguf, &format!("{lp}.ssm_a"))?
                     .into_iter()
                     .map(|v| (-v).max(1e-30).ln())
                     .collect();
-                let norm_weight = load_gguf_f32(gguf, &format!("{lp}.ssm_norm.weight"))?;
+                let a_log = GpuVec::new(a_log_vec, &backend)?;
+                let norm_weight = GpuVec::new(
+                    load_gguf_f32(gguf, &format!("{lp}.ssm_norm.weight"))?,
+                    &backend,
+                )?;
                 let out_proj =
                     load_gguf_matrix(gguf, &format!("{lp}.ssm_out.weight"), &backend)?;
                 TokenMixer::LinearAttn(LinearAttnLayer {
@@ -1228,6 +1243,17 @@ fn load_from_gguf(
         embed_tokens.to_shared_weight_matrix(&backend)?
     };
     let inv_freq = GpuVec::new(build_inv_freq(&cfg), &backend)?;
+    let mtp = if gguf.contains(&format!("blk.{}.nextn.eh_proj.weight", cfg.num_hidden_layers)) {
+        Some(load_gguf_qwen4_mtp(
+            gguf,
+            &cfg,
+            &backend,
+            &cpu_offload_backend,
+            opts,
+        )?)
+    } else {
+        None
+    };
 
     Ok(QwenModel {
         config: cfg,
@@ -1239,7 +1265,189 @@ fn load_from_gguf(
         lm_head,
         inv_freq,
         vision: None,
-        mtp: None,
+        mtp,
+    })
+}
+
+fn load_gguf_qwen4_mtp(
+    gguf: &GgufFile,
+    cfg: &QwenConfig,
+    backend: &Backend,
+    cpu_offload_backend: &Backend,
+    opts: LoadOptions,
+) -> Result<QwenMtpDrafter> {
+    let il = cfg.num_hidden_layers;
+    let lp = format!("blk.{il}");
+    let pre_fc_norm_embedding = load_gguf_f32(gguf, &format!("{lp}.nextn.enorm.weight"))?;
+    let pre_fc_norm_hidden = load_gguf_f32(gguf, &format!("{lp}.nextn.hnorm.weight"))?;
+    let fc = load_gguf_matrix(gguf, &format!("{lp}.nextn.eh_proj.weight"), backend)?;
+    let hc_head = load_gguf_hc(
+        gguf,
+        &format!("{lp}.nextn.hc_head_norm.weight"),
+        &format!("{lp}.nextn.hc_head_up.weight"),
+        None,
+        &format!("{lp}.nextn.hc_head_down.weight"),
+        None,
+        cfg.hc_lowrank,
+        cfg.hc_count,
+        backend,
+    )?;
+
+    let attn_hc = load_gguf_hc(
+        gguf,
+        &format!("{lp}.hc_attn_norm.weight"),
+        &format!("{lp}.hc_attn_up.weight"),
+        Some(&format!("{lp}.hc_attn_down_inject.weight")),
+        &format!("{lp}.hc_attn_down.weight"),
+        Some(&format!("{lp}.hc_attn_inject.weight")),
+        cfg.hc_lowrank,
+        cfg.hc_count,
+        backend,
+    )?;
+    let mlp_hc = load_gguf_hc(
+        gguf,
+        &format!("{lp}.hc_ffn_norm.weight"),
+        &format!("{lp}.hc_ffn_up.weight"),
+        Some(&format!("{lp}.hc_ffn_down_inject.weight")),
+        &format!("{lp}.hc_ffn_down.weight"),
+        Some(&format!("{lp}.hc_ffn_inject.weight")),
+        cfg.hc_lowrank,
+        cfg.hc_count,
+        backend,
+    )?;
+
+    let q_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_q.weight"), backend)?;
+    let k_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_k.weight"), backend)?;
+    let v_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_v.weight"), backend)?;
+    let o_proj = load_gguf_matrix(gguf, &format!("{lp}.attn_output.weight"), backend)?;
+    let q_norm = if gguf.contains(&format!("{lp}.attn_q_norm.weight")) {
+        Some(GpuVec::new(
+            load_gguf_f32(gguf, &format!("{lp}.attn_q_norm.weight"))?,
+            backend,
+        )?)
+    } else {
+        None
+    };
+    let k_norm = if gguf.contains(&format!("{lp}.attn_k_norm.weight")) {
+        Some(GpuVec::new(
+            load_gguf_f32(gguf, &format!("{lp}.attn_k_norm.weight"))?,
+            backend,
+        )?)
+    } else {
+        None
+    };
+    let indexer = if cfg.has_qsa() && gguf.contains(&format!("{lp}.indexer.q_proj.weight")) {
+        Some(QsaIndexerLayer {
+            proj: QsaIndexerProj::Separate {
+                q_proj: load_gguf_matrix(gguf, &format!("{lp}.indexer.q_proj.weight"), backend)?,
+                k_proj: load_gguf_matrix(gguf, &format!("{lp}.indexer.k_proj.weight"), backend)?,
+            },
+            q_layernorm: load_gguf_f32(gguf, &format!("{lp}.indexer.q_norm.weight"))?,
+            k_layernorm: load_gguf_f32(gguf, &format!("{lp}.indexer.k_norm.weight"))?,
+        })
+    } else {
+        None
+    };
+    let mixer = TokenMixer::FullAttn(FullAttnLayer {
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        q_bias: None,
+        k_bias: None,
+        v_bias: None,
+        q_norm,
+        k_norm,
+        indexer,
+    });
+
+    let ffn = if gguf.contains(&format!("{lp}.ffn_gate_inp.weight")) {
+        let router = load_gguf_matrix(gguf, &format!("{lp}.ffn_gate_inp.weight"), backend)?;
+        let gu_name = format!("{lp}.ffn_gate_up_exps.weight");
+        let g_name = format!("{lp}.ffn_gate_exps.weight");
+        let u_name = format!("{lp}.ffn_up_exps.weight");
+        let dn_name = format!("{lp}.ffn_down_exps.weight");
+        let mut moe_bytes = gguf
+            .tensors
+            .get(&dn_name)
+            .map(|t| t.byte_size())
+            .unwrap_or(0);
+        if let Some(t) = gguf.tensors.get(&gu_name) {
+            moe_bytes = moe_bytes.saturating_add(t.byte_size());
+        } else {
+            moe_bytes = moe_bytes
+                .saturating_add(gguf.tensors.get(&g_name).map(|t| t.byte_size()).unwrap_or(0))
+                .saturating_add(gguf.tensors.get(&u_name).map(|t| t.byte_size()).unwrap_or(0));
+        }
+        let offload = backend.is_gpu()
+            && (opts.cpu_moe
+                || opts.n_cpu_moe.is_some_and(|n| n > 0)
+                || (opts.auto_vram_offload
+                    && backend.free_vram_bytes().is_some_and(|free| {
+                        free < moe_bytes.saturating_add(AUTO_OFFLOAD_VRAM_RESERVE_BYTES)
+                    })));
+        let exp_be = if offload {
+            cpu_offload_backend
+        } else {
+            backend
+        };
+        let gate_up = if gguf.contains(&gu_name) {
+            ExpertGateUp::Packed(load_gguf_3d_slices(gguf, &gu_name, exp_be)?)
+        } else {
+            ExpertGateUp::Separate {
+                gate: load_gguf_3d_slices(gguf, &g_name, exp_be)?,
+                up: load_gguf_3d_slices(gguf, &u_name, exp_be)?,
+            }
+        };
+        let down_exps = load_gguf_3d_slices(gguf, &dn_name, exp_be)?;
+        let shared_expert = if gguf.contains(&format!("{lp}.ffn_gate_shexp.weight")) {
+            Some(DenseMlpLayer {
+                gate_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_gate_shexp.weight"), backend)?,
+                up_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_up_shexp.weight"), backend)?,
+                down_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_down_shexp.weight"), backend)?,
+            })
+        } else {
+            None
+        };
+        let shared_expert_gate = if gguf.contains(&format!("{lp}.ffn_gate_inp_shexp.weight")) {
+            Some(load_gguf_matrix(
+                gguf,
+                &format!("{lp}.ffn_gate_inp_shexp.weight"),
+                backend,
+            )?)
+        } else {
+            None
+        };
+        FeedForward::Moe(MoeMlpLayer {
+            router,
+            gate_up,
+            down_exps,
+            shared_expert,
+            shared_expert_gate,
+        })
+    } else {
+        FeedForward::Dense(DenseMlpLayer {
+            gate_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_gate.weight"), backend)?,
+            up_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_up.weight"), backend)?,
+            down_proj: load_gguf_matrix(gguf, &format!("{lp}.ffn_down.weight"), backend)?,
+        })
+    };
+
+    Ok(QwenMtpDrafter {
+        pre_fc_norm_embedding,
+        pre_fc_norm_hidden,
+        fc,
+        layers: vec![DecoderLayer {
+            input_layernorm: None,
+            post_attention_layernorm: None,
+            attn_hc: Some(attn_hc),
+            mlp_hc: Some(mlp_hc),
+            ple: None,
+            mixer,
+            ffn,
+        }],
+        norm: Vec::new(),
+        hc_head: Some(hc_head),
     })
 }
 
@@ -1321,6 +1529,7 @@ fn load_st_mtp(
         fc,
         layers: mtp_layers,
         norm,
+        hc_head: None,
     })
 }
 
@@ -1430,6 +1639,7 @@ fn load_gguf_mtp(
         fc,
         layers: mtp_layers,
         norm,
+        hc_head: None,
     })
 }
 
@@ -1691,8 +1901,28 @@ mod tests {
         add_t("blk.1.indexer.q_norm.weight", &[idx_hd], 1.0);
         add_t("blk.1.indexer.k_norm.weight", &[idx_hd], 1.0);
 
-        // MoE + shared expert for both layers
-        for l in 0..2 {
+        // Layer 2: Embedded Qwen4 MTP block (`blk.2.nextn.*`)
+        add_t("blk.2.nextn.enorm.weight", &[hidden], 1.0);
+        add_t("blk.2.nextn.hnorm.weight", &[hc_dim], 1.0);
+        add_t("blk.2.nextn.eh_proj.weight", &[hidden * 2, hidden], 0.02);
+        add_t("blk.2.nextn.hc_head_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.2.nextn.hc_head_down.weight", &[hc_dim, hc_lr], 0.02);
+        add_t("blk.2.nextn.hc_head_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.2.hc_attn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.2.hc_attn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.2.hc_attn_down_inject.weight", &[hc_dim, hc_lr + hc], 0.02);
+        add_t("blk.2.hc_ffn_norm.weight", &[hidden, hc], 1.0);
+        add_t("blk.2.hc_ffn_up.weight", &[hc_lr, hc_dim], 0.02);
+        add_t("blk.2.hc_ffn_down_inject.weight", &[hc_dim, hc_lr + hc], 0.02);
+        add_t("blk.2.attn_q.weight", &[hidden, n_heads * head_dim * 2], 0.02);
+        add_t("blk.2.attn_k.weight", &[hidden, n_kv_heads * head_dim], 0.02);
+        add_t("blk.2.attn_v.weight", &[hidden, n_kv_heads * head_dim], 0.02);
+        add_t("blk.2.attn_output.weight", &[n_heads * head_dim, hidden], 0.02);
+        add_t("blk.2.attn_q_norm.weight", &[head_dim], 1.0);
+        add_t("blk.2.attn_k_norm.weight", &[head_dim], 1.0);
+
+        // MoE + shared expert for trunk layers (0, 1) and MTP layer (2)
+        for l in 0..3 {
             add_t(&format!("blk.{l}.ffn_gate_inp.weight"), &[hidden, n_experts], 0.02);
             add_t(&format!("blk.{l}.ffn_gate_up_exps.weight"), &[hidden, moe_inter * 2, n_experts], 0.02);
             add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[moe_inter, hidden, n_experts], 0.02);
@@ -1795,6 +2025,17 @@ mod tests {
         let logits_decode = model.forward(&[5], &mut cache, false).unwrap();
         assert_eq!(logits_decode.len(), vocab);
         assert!(logits_decode.iter().all(|v| v.is_finite()));
+
+        // Verify embedded Qwen4 MTP drafter (`blk.2.nextn.*`) loaded and drafts cleanly
+        assert!(model.mtp.is_some(), "embedded blk.2.nextn MTP drafter should auto-load");
+        let mut mtp_cache = crate::model::mtp::MtpCache::new(&model, KvCacheType::F32);
+        let (v_logits, v_pre_hc) = model.forward_with_hidden(&[6], &mut cache).unwrap();
+        assert_eq!(v_logits.len(), vocab);
+        assert_eq!(v_pre_hc.len(), hc_dim);
+        let drafted = model
+            .mtp_draft_k(6, &v_pre_hc, &mut mtp_cache, cache.seq_len, 2)
+            .unwrap();
+        assert_eq!(drafted.len(), 2);
 
         let _ = std::fs::remove_file(&tmp);
     }

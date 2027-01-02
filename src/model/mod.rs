@@ -85,10 +85,10 @@ pub struct LinearAttnLayer {
     pub in_proj_z: WeightMatrix,
     pub in_proj_b: WeightMatrix,
     pub in_proj_a: WeightMatrix,
-    pub conv1d_weight: Vec<f32>, // [conv_dim, conv_kernel_size]
-    pub dt_bias: Vec<f32>,       // [num_v_heads]
-    pub a_log: Vec<f32>,         // [num_v_heads]
-    pub norm_weight: Vec<f32>,   // [head_v_dim] (1-centered, NOT +1 shifted)
+    pub conv1d_weight: GpuVec, // [conv_dim, conv_kernel_size]
+    pub dt_bias: GpuVec,       // [num_v_heads]
+    pub a_log: GpuVec,         // [num_v_heads]
+    pub norm_weight: GpuVec,   // [head_v_dim] (1-centered, NOT +1 shifted)
     pub out_proj: WeightMatrix,
 }
 
@@ -129,7 +129,7 @@ pub enum FeedForward {
 
 /// Qwen4 Gated Residual / Hyper-Connection stream mixer.
 pub struct HyperConnectionLayer {
-    pub hc_norm: Vec<f32>, // [hc_count * hidden], already +1 shifted
+    pub hc_norm: GpuVec, // [hc_count * hidden], already +1 shifted
     pub input_mix_weight_down: WeightMatrix, // [hc_lowrank, hc_count * hidden]
     pub input_mix_weight_up: WeightMatrix,   // [hc_count * hidden, hc_lowrank]
     pub block_inject_weight: Option<WeightMatrix>, // [hc_count, hc_count * hidden]

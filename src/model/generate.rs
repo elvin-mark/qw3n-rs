@@ -256,7 +256,11 @@ pub fn generate_with_mtp(
 ) -> Result<(Vec<u32>, MtpStats)> {
     let mut mtp_cache = crate::model::mtp::MtpCache::new(model, cache.kv_type);
     let vocab = model.config.vocab_size;
-    let h_dim = model.config.hidden_size;
+    let h_dim = if model.config.has_hyper_connections() {
+        model.config.hc_count * model.config.hidden_size
+    } else {
+        model.config.hidden_size
+    };
     let k_draft = draft_k.max(1);
 
     let t0 = Instant::now();
@@ -291,7 +295,7 @@ pub fn generate_with_mtp(
         total_drafted += drafted.len();
 
         // 2. Snapshot state (needed for hybrid DeltaNet/PLE rollback) and run single K+1 verification
-        let snap = cache.snapshot_for_rollback();
+        let snap = model.snapshot_cache_for_rollback(cache)?;
         let mut verify_ids = Vec::with_capacity(1 + drafted.len());
         verify_ids.push(cur_tok);
         verify_ids.extend_from_slice(&drafted);
@@ -323,7 +327,7 @@ pub fn generate_with_mtp(
             }) || !model.config.ple_layer_ids.is_empty();
             if has_recurrent {
                 // Exact state replay for recurrent DeltaNet / PLE layers
-                cache.restore_snapshot(snap);
+                model.restore_cache_snapshot(cache, snap)?;
                 let replay_ids = &verify_ids[..keep_new];
                 let (_, r_hidden) = model.forward_with_hidden(replay_ids, cache)?;
                 cur_hidden = r_hidden[(keep_new - 1) * h_dim..keep_new * h_dim].to_vec();

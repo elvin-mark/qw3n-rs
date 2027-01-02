@@ -226,6 +226,9 @@ impl QwenModel {
                 Backend::Cpu { .. } => {}
             }
         }
+        if self.can_use_qwen4_cuda_session(cache) {
+            return self.forward_qwen4_cuda(input_ids, cache, all_logits);
+        }
 
         let hidden = self.forward_hidden_public(input_ids, cache)?;
         let seq_len = input_ids.len();
@@ -272,6 +275,9 @@ impl QwenModel {
                 }
                 return Ok(best_i);
             }
+        }
+        if self.can_use_qwen4_cuda_session(cache) {
+            return self.forward_qwen4_cuda_greedy(input_ids, cache);
         }
 
         let hidden = self.forward_hidden_public(input_ids, cache)?;
@@ -347,15 +353,46 @@ impl QwenModel {
     }
 
     /// Run forward pass returning `(all_logits, all_hidden)` for lossless MTP verification.
+    /// For Qwen4 (`has_hyper_connections`), `all_hidden` is the pre-final-mixer 4-stream residual
+    /// `[seq_len, hc_count * hidden_size]` required by `blk.{n}.nextn`.
     pub fn forward_with_hidden(
         &self,
         input_ids: &[u32],
         cache: &mut QwenCache,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if self.can_use_qwen4_cuda_session(cache) {
+            return self.forward_qwen4_cuda_with_hidden(input_ids, cache);
+        }
         let seq_len = input_ids.len();
-        let hidden = self.forward_hidden_public(input_ids, cache)?;
-        let logits = self.backend.linear(&hidden, &self.lm_head, None, seq_len);
-        Ok((logits, hidden))
+        if self.config.has_hyper_connections() {
+            let (final_hidden, pre_final_hc) =
+                self.forward_hidden_public_with_pre_hc(input_ids, cache)?;
+            let logits = self
+                .backend
+                .linear(&final_hidden, &self.lm_head, None, seq_len);
+            Ok((logits, pre_final_hc))
+        } else {
+            let hidden = self.forward_hidden_public(input_ids, cache)?;
+            let logits = self.backend.linear(&hidden, &self.lm_head, None, seq_len);
+            Ok((logits, hidden))
+        }
+    }
+
+    fn forward_hidden_public_with_pre_hc(
+        &self,
+        input_ids: &[u32],
+        cache: &mut QwenCache,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let seq_len = input_ids.len();
+        let past_len = cache.seq_len;
+        let embeds = self.embed_tokens.lookup(input_ids);
+        let pos_3d: Vec<[usize; 3]> = (0..seq_len)
+            .map(|t| {
+                let p = ((past_len + t) as isize + cache.rope_delta).max(0) as usize;
+                [p, p, p]
+            })
+            .collect();
+        self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, &pos_3d, cache)
     }
 
     /// Core hidden-state forward pass supporting ALL Qwen architectures (Qwen2.5 → Qwen4-35B-A3B).
@@ -383,6 +420,18 @@ impl QwenModel {
         pos_3d: &[[usize; 3]],
         cache: &mut QwenCache,
     ) -> Result<Vec<f32>> {
+        let (final_h, _) =
+            self.forward_hidden_with_embeds_pre_hc(input_ids, embeds, pos_3d, cache)?;
+        Ok(final_h)
+    }
+
+    fn forward_hidden_with_embeds_pre_hc(
+        &self,
+        input_ids: &[u32],
+        embeds: Vec<f32>,
+        pos_3d: &[[usize; 3]],
+        cache: &mut QwenCache,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.config;
         let seq_len = input_ids.len();
         let past_len = cache.seq_len;
@@ -482,14 +531,35 @@ impl QwenModel {
         // 4. Final norm or Qwen4 final hyper_connection_mixer
         if let Some(final_hc) = &self.final_hc_mixer {
             let (mixed, _) = self.run_hc(final_hc, &hidden, seq_len);
-            Ok(mixed)
+            Ok((mixed, hidden))
         } else if let Some(fnorm) = &self.final_norm {
-            Ok(self
+            let normed = self
                 .backend
-                .rmsnorm(&hidden, Some(&fnorm.host), seq_len, h_dim, cfg.rms_norm_eps))
+                .rmsnorm(&hidden, Some(&fnorm.host), seq_len, h_dim, cfg.rms_norm_eps);
+            Ok((normed, hidden))
         } else {
-            Ok(hidden)
+            Ok((hidden.clone(), hidden))
         }
+    }
+
+    pub(crate) fn run_hc_pub(
+        &self,
+        hc: &HyperConnectionLayer,
+        hyper_input: &[f32],
+        seq_len: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        self.run_hc(hc, hyper_input, seq_len)
+    }
+
+    pub(crate) fn run_ple_pub(
+        &self,
+        ple: &PleLayer,
+        hidden_states: &mut [f32],
+        input_ids: &[u32],
+        lcache: &mut LayerCache,
+        seq_len: usize,
+    ) {
+        self.run_ple(ple, hidden_states, input_ids, lcache, seq_len);
     }
 
     /// Qwen4 Hyper-Connection stream mixer (`Qwen4ExpTextGatedResidual`).
@@ -507,7 +577,7 @@ impl QwenModel {
         // 1. Grouped zero-centered RMSNorm (group_size = hidden_size)
         let normed = grouped_rmsnorm(
             hyper_input,
-            &hc.hc_norm,
+            &hc.hc_norm.host,
             seq_len,
             hc_hidden,
             h_dim,
@@ -772,7 +842,7 @@ impl QwenModel {
         let state_len = k_sz;
         for c in 0..conv_dim {
             let st_slice = &mut lcache.conv_state[c * state_len..(c + 1) * state_len];
-            let w_slice = &lin.conv1d_weight[c * k_sz..(c + 1) * k_sz];
+            let w_slice = &lin.conv1d_weight.host[c * k_sz..(c + 1) * k_sz];
 
             let mut buf = vec![0.0f32; state_len + seq_len];
             if lcache.has_linear_state {
@@ -828,7 +898,7 @@ impl QwenModel {
 
                 let v_t = &v_all[vh * head_v_dim..(vh + 1) * head_v_dim];
                 let beta_t = sigmoid(b_raw[t * num_v_heads + vh]);
-                let g_t = -lin.a_log[vh].exp() * softplus(a_raw[t * num_v_heads + vh] + lin.dt_bias[vh]);
+                let g_t = -lin.a_log.host[vh].exp() * softplus(a_raw[t * num_v_heads + vh] + lin.dt_bias.host[vh]);
                 let decay_t = g_t.exp();
 
                 // State slice: [head_k_dim, head_v_dim]
@@ -882,7 +952,7 @@ impl QwenModel {
                     } else {
                         silu(z_row[d])
                     };
-                    row[d] = row[d] * inv * lin.norm_weight[d] * g;
+                    row[d] = row[d] * inv * lin.norm_weight.host[d] * g;
                 }
             }
         }
@@ -1231,22 +1301,22 @@ impl QwenModel {
                 let mut acc = vec![0.0f32; seq_len * h_dim];
                 for t in 0..seq_len {
                     let xt = &x[t * h_dim..(t + 1) * h_dim];
-                    let out_t = &mut acc[t * h_dim..(t + 1) * h_dim];
-                    for k in 0..top_k {
-                        let eid = expert_ids[t * top_k + k];
-                        let w = expert_wts[t * top_k + k];
-                        let y = self.backend.mlp_geglu(
-                            xt,
-                            &gate[eid],
-                            &up[eid],
-                            &moe.down_exps[eid],
-                            1,
-                            true,
-                        );
-                        for d in 0..h_dim {
-                            out_t[d] += y[d] * w;
-                        }
-                    }
+                    let ids_u32: Vec<u32> = expert_ids[t * top_k..(t + 1) * top_k]
+                        .iter()
+                        .map(|&e| e as u32)
+                        .collect();
+                    let wts = &expert_wts[t * top_k..(t + 1) * top_k];
+                    let y = self.backend.moe_top_k_separate(
+                        xt,
+                        gate,
+                        up,
+                        &moe.down_exps,
+                        &ids_u32,
+                        wts,
+                        cfg.moe_intermediate_size,
+                        true,
+                    );
+                    acc[t * h_dim..(t + 1) * h_dim].copy_from_slice(&y);
                 }
                 acc
             }
@@ -1273,7 +1343,7 @@ impl QwenModel {
     }
 }
 
-fn inject_hc_residual(
+pub(crate) fn inject_hc_residual(
     hyper_state: &mut [f32],
     sub_out: &[f32],
     inj_weights: &[f32],

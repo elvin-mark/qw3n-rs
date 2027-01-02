@@ -3804,4 +3804,418 @@ __global__ void gqa_attn_split_q8_0(
     }
 }
 
+// ============================================================================
+// Fused MoE (Separate gate/up experts) & Qwen4 GPU-Resident Kernels
+// ============================================================================
+
+// Fused MoE separate gate+up+act using Q8_1 + dp4a for seq_len == 1.
+// Grid: (ceil(moe_inter / 2), top_k, 1), Block: (32, 2, 1).
+__global__ void moe_gate_up_sep_geglu_dp4a(
+    const BlockQ8_1* __restrict__ Xq,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    const unsigned int* __restrict__ exp_ids,
+    float* __restrict__ Out_act,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int gate_qtype,
+    unsigned int gate_row_bytes,
+    unsigned long long gate_stride,
+    unsigned int up_qtype,
+    unsigned int up_row_bytes,
+    unsigned long long up_stride,
+    unsigned int mode
+) {
+    unsigned int r = blockIdx.x * 2u + threadIdx.y;
+    unsigned int k_idx = blockIdx.y;
+    if (r >= moe_inter || k_idx >= top_k) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int exp_id = exp_ids[k_idx];
+    const unsigned char* wg = W_gate + (size_t)exp_id * (size_t)gate_stride + (size_t)r * gate_row_bytes;
+    const unsigned char* wu = W_up + (size_t)exp_id * (size_t)up_stride + (size_t)r * up_row_bytes;
+    float g = dot_q8_1_dp4a_1(Xq, wg, hidden, gate_qtype, tid);
+    float u = dot_q8_1_dp4a_1(Xq, wu, hidden, up_qtype, tid);
+    if (tid == 0u) {
+        Out_act[(size_t)k_idx * moe_inter + r] = apply_act(g, mode) * u;
+    }
+}
+
+// Batched fused MoE separate gate+up+act for arbitrary seq_len and quant types.
+// Grid: (ceil(moe_inter / 4), top_k, seq_len), Block: (32, 4, 1).
+__global__ void moe_gate_up_sep_geglu_quant(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ W_gate,
+    const unsigned char* __restrict__ W_up,
+    const unsigned int* __restrict__ exp_ids,
+    float* __restrict__ Out_act,
+    unsigned int seq_len,
+    unsigned int top_k,
+    unsigned int moe_inter,
+    unsigned int hidden,
+    unsigned int gate_qtype,
+    unsigned int gate_row_bytes,
+    unsigned long long gate_stride,
+    unsigned int up_qtype,
+    unsigned int up_row_bytes,
+    unsigned long long up_stride,
+    unsigned int mode
+) {
+    unsigned int r = blockIdx.x * 4u + threadIdx.y;
+    unsigned int k_idx = blockIdx.y;
+    unsigned int t = blockIdx.z;
+    if (r >= moe_inter || k_idx >= top_k || t >= seq_len) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int exp_id = exp_ids[(size_t)t * top_k + k_idx];
+    const float* x_tok = X + (size_t)t * hidden;
+    const unsigned char* wg = W_gate + (size_t)exp_id * (size_t)gate_stride + (size_t)r * gate_row_bytes;
+    const unsigned char* wu = W_up + (size_t)exp_id * (size_t)up_stride + (size_t)r * up_row_bytes;
+    float g = dot_quant_warp(x_tok, wg, hidden, gate_qtype, tid);
+    float u = dot_quant_warp(x_tok, wu, hidden, up_qtype, tid);
+    if (tid == 0u) {
+        Out_act[((size_t)t * top_k + k_idx) * moe_inter + r] = apply_act(g, mode) * u;
+    }
+}
+
+// dst[t, d] += src[t, d] * sigmoid(gates[t])
+__global__ void mul_sigmoid_add_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    const float* __restrict__ gates,
+    unsigned int seq_len,
+    unsigned int hidden
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * hidden;
+    if (idx >= total) return;
+    unsigned int t = idx / hidden;
+    float g = 1.0f / (1.0f + expf(-gates[t]));
+    dst[idx] = fmaf(src[idx], g, dst[idx]);
+}
+
+// Expand [T, H] -> [T, hc_count, H] by repeating each token embedding across streams.
+__global__ void hc_expand_f32(
+    const float* __restrict__ inp,
+    float* __restrict__ out,
+    unsigned int seq_len,
+    unsigned int hc_count,
+    unsigned int h_dim
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * hc_count * h_dim;
+    if (idx >= total) return;
+    unsigned int d = idx % h_dim;
+    unsigned int t = idx / (hc_count * h_dim);
+    out[idx] = inp[(size_t)t * h_dim + d];
+}
+
+// Grouped RMSNorm over [seq_len, hc_count, h_dim] with per-stream weights [hc_count, h_dim].
+// Grid: (seq_len * hc_count, 1, 1), Block: (256, 1, 1).
+__global__ void grouped_rmsnorm_f32(
+    const float* __restrict__ X,
+    const float* __restrict__ W,
+    float* __restrict__ Out,
+    unsigned int seq_len,
+    unsigned int hc_count,
+    unsigned int h_dim,
+    float eps
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= seq_len * hc_count) return;
+    unsigned int s = row % hc_count;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int wid = tid >> 5;
+    __shared__ float sm[8];
+
+    const float* xrow = X + (size_t)row * h_dim;
+    const float* wrow = W + (size_t)s * h_dim;
+    float* orow = Out + (size_t)row * h_dim;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < h_dim; i += 256u) {
+        float v = xrow[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    if (lane == 0u) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0u) {
+        float tot = (lane < 8u) ? sm[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0u) sm[0] = rsqrtf(tot / (float)h_dim + eps);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    for (unsigned int i = tid; i < h_dim; i += 256u) {
+        orow[i] = xrow[i] * inv * wrow[i];
+    }
+}
+
+// x[i] = silu(x[i] * scale)
+__global__ void silu_scale_inplace_f32(float* x, float scale, unsigned int n) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float v = x[idx] * scale;
+        x[idx] = v / (1.0f + expf(-v));
+    }
+}
+
+// out[t, d] = mean_s(sigmoid(mix_w[t, s, d]) * normed[t, s, d])
+__global__ void hc_mix_mean_f32(
+    const float* __restrict__ normed,
+    const float* __restrict__ mix_w,
+    float* __restrict__ out,
+    unsigned int seq_len,
+    unsigned int hc_count,
+    unsigned int h_dim
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * h_dim;
+    if (idx >= total) return;
+    unsigned int t = idx / h_dim;
+    unsigned int d = idx % h_dim;
+    float acc = 0.0f;
+    for (unsigned int s = 0u; s < hc_count; ++s) {
+        size_t off = ((size_t)t * hc_count + s) * h_dim + d;
+        float w = 1.0f / (1.0f + expf(-mix_w[off]));
+        acc = fmaf(w, normed[off], acc);
+    }
+    out[idx] = acc / (float)hc_count;
+}
+
+// h[t, s, d] += sub_out[t, d] * (2 * sigmoid(inj[t, s] / hc_count))
+__global__ void hc_inject_residual_f32(
+    float* __restrict__ h,
+    const float* __restrict__ sub_out,
+    const float* __restrict__ inj,
+    unsigned int seq_len,
+    unsigned int hc_count,
+    unsigned int h_dim
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * hc_count * h_dim;
+    if (idx >= total) return;
+    unsigned int d = idx % h_dim;
+    unsigned int ts = idx / h_dim;
+    unsigned int t = ts / hc_count;
+    float w = 2.0f / (1.0f + expf(-inj[ts] / (float)hc_count));
+    h[idx] = fmaf(sub_out[(size_t)t * h_dim + d], w, h[idx]);
+}
+
+// Split q_raw [seq_len, nh, 2 * hd] into q_out [seq_len, nh, hd] and gate_out [seq_len, nh, hd].
+__global__ void split_q_gate_f32(
+    const float* __restrict__ q_raw,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    unsigned int seq_len,
+    unsigned int nh,
+    unsigned int hd
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * nh * hd;
+    if (idx >= total) return;
+    unsigned int d = idx % hd;
+    unsigned int th = idx / hd;
+    size_t src = (size_t)th * (2u * hd) + d;
+    q_out[idx] = q_raw[src];
+    gate_out[idx] = q_raw[src + hd];
+}
+
+// x[i] *= sigmoid(gate[i])
+__global__ void mul_sigmoid_inplace_f32(float* x, const float* __restrict__ gate, unsigned int n) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        x[idx] *= 1.0f / (1.0f + expf(-gate[idx]));
+    }
+}
+
+// Partial NeoX RoPE in-place on [seq_len, num_heads, head_dim], rotating only [0..2*half_rot).
+__global__ void partial_rope_inplace_f32(
+    float* __restrict__ X,
+    const float* __restrict__ inv_freq,
+    unsigned int seq_len,
+    unsigned int past_len,
+    unsigned int num_heads,
+    unsigned int head_dim,
+    unsigned int half_rot
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = seq_len * num_heads * half_rot;
+    if (idx >= total) return;
+    unsigned int i = idx % half_rot;
+    unsigned int th = idx / half_rot;
+    unsigned int t = th / num_heads;
+    unsigned int pos = past_len + t;
+    size_t base = (size_t)th * head_dim;
+    float angle = (float)pos * inv_freq[i];
+    float s, c;
+    sincosf(angle, &s, &c);
+    float x0 = X[base + i];
+    float x1 = X[base + half_rot + i];
+    X[base + i] = fmaf(x0, c, -x1 * s);
+    X[base + half_rot + i] = fmaf(x0, s, x1 * c);
+}
+
+// Causal depthwise Conv1d + SiLU + state update for Gated DeltaNet (1 thread per channel).
+__global__ void deltanet_conv1d_silu_f32(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ mixed_qkv,
+    unsigned int seq_len,
+    unsigned int conv_dim,
+    unsigned int k_sz,
+    unsigned int has_state
+) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    float* st = conv_state + (size_t)c * k_sz;
+    const float* w = conv_w + (size_t)c * k_sz;
+    float win[8];
+    for (unsigned int i = 0u; i < k_sz; ++i) {
+        win[i] = has_state ? st[i] : 0.0f;
+    }
+    for (unsigned int t = 0u; t < seq_len; ++t) {
+        for (unsigned int i = 0u; i + 1u < k_sz; ++i) {
+            win[i] = win[i + 1u];
+        }
+        win[k_sz - 1u] = qkv_in[(size_t)t * conv_dim + c];
+        float acc = 0.0f;
+        for (unsigned int k = 0u; k < k_sz; ++k) {
+            acc = fmaf(win[k], w[k], acc);
+        }
+        mixed_qkv[(size_t)t * conv_dim + c] = acc / (1.0f + expf(-acc));
+    }
+    for (unsigned int i = 0u; i < k_sz; ++i) {
+        st[i] = win[i];
+    }
+}
+
+// Fused Gated DeltaNet recurrence + RMSNormGated (1 block per v-head, head_v_dim threads).
+// Requires head_k_dim <= 256 and head_v_dim <= 256 (multiple of 32).
+__global__ void deltanet_recurrence_norm_f32(
+    const float* __restrict__ mixed_qkv,
+    const float* __restrict__ z,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ a_log,
+    const float* __restrict__ norm_w,
+    float* __restrict__ rec_state,
+    float* __restrict__ core_out,
+    unsigned int seq_len,
+    unsigned int num_k_heads,
+    unsigned int num_v_heads,
+    unsigned int head_k_dim,
+    unsigned int head_v_dim,
+    float eps,
+    unsigned int v_heads_tiled,
+    unsigned int gate_is_sigmoid
+) {
+    unsigned int vh = blockIdx.x;
+    if (vh >= num_v_heads) return;
+    unsigned int vi = threadIdx.x;
+    unsigned int lane = vi & 31u;
+    unsigned int wid = vi >> 5;
+    unsigned int nwarps = blockDim.x >> 5;
+
+    __shared__ float sm_q[256];
+    __shared__ float sm_k[256];
+    __shared__ float sm_warp[8];
+
+    unsigned int key_dim = num_k_heads * head_k_dim;
+    unsigned int value_dim = num_v_heads * head_v_dim;
+    unsigned int conv_dim = 2u * key_dim + value_dim;
+    unsigned int v_per_k = num_v_heads / num_k_heads;
+    unsigned int kh = v_heads_tiled ? (vh % num_k_heads) : (vh / v_per_k);
+    float q_scale = rsqrtf((float)head_k_dim);
+    float neg_a_exp = -expf(a_log[vh]);
+    float dt_b = dt_bias[vh];
+    float nw = norm_w[vi];
+    float* state = rec_state + (size_t)vh * head_k_dim * head_v_dim;
+
+    for (unsigned int t = 0u; t < seq_len; ++t) {
+        const float* row = mixed_qkv + (size_t)t * conv_dim;
+        float qv = (vi < head_k_dim) ? row[(size_t)kh * head_k_dim + vi] : 0.0f;
+        float kv = (vi < head_k_dim) ? row[key_dim + (size_t)kh * head_k_dim + vi] : 0.0f;
+        if (vi < head_k_dim) {
+            sm_q[vi] = qv;
+            sm_k[vi] = kv;
+        }
+
+        // L2 norm Q
+        float sq = warp_sum(qv * qv);
+        if (lane == 0u) sm_warp[wid] = sq;
+        __syncthreads();
+        if (wid == 0u) {
+            float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
+            tot = warp_sum(tot);
+            if (lane == 0u) sm_warp[0] = rsqrtf(tot + 1e-6f) * q_scale;
+        }
+        __syncthreads();
+        float inv_q = sm_warp[0];
+
+        // L2 norm K
+        float sk = warp_sum(kv * kv);
+        if (lane == 0u) sm_warp[wid] = sk;
+        __syncthreads();
+        if (wid == 0u) {
+            float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
+            tot = warp_sum(tot);
+            if (lane == 0u) sm_warp[0] = rsqrtf(tot + 1e-6f);
+        }
+        __syncthreads();
+        float inv_k = sm_warp[0];
+
+        if (vi < head_k_dim) {
+            sm_q[vi] *= inv_q;
+            sm_k[vi] *= inv_k;
+        }
+        __syncthreads();
+
+        float beta_t = 1.0f / (1.0f + expf(-b_raw[(size_t)t * num_v_heads + vh]));
+        float a_in = a_raw[(size_t)t * num_v_heads + vh] + dt_b;
+        float sp = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
+        float decay_t = expf(neg_a_exp * sp);
+
+        // Pass 1: decay state & read kv_mem
+        float kv_mem = 0.0f;
+        for (unsigned int ki = 0u; ki < head_k_dim; ++ki) {
+            float sv = state[(size_t)ki * head_v_dim + vi] * decay_t;
+            state[(size_t)ki * head_v_dim + vi] = sv;
+            kv_mem = fmaf(sv, sm_k[ki], kv_mem);
+        }
+
+        // Pass 2: delta update & query readout
+        float v_t = row[2u * key_dim + (size_t)vh * head_v_dim + vi];
+        float delta = (v_t - kv_mem) * beta_t;
+        float out_vi = 0.0f;
+        for (unsigned int ki = 0u; ki < head_k_dim; ++ki) {
+            float sv = fmaf(sm_k[ki], delta, state[(size_t)ki * head_v_dim + vi]);
+            state[(size_t)ki * head_v_dim + vi] = sv;
+            out_vi = fmaf(sv, sm_q[ki], out_vi);
+        }
+
+        // RMSNormGated over head_v_dim
+        float ss = warp_sum(out_vi * out_vi);
+        if (lane == 0u) sm_warp[wid] = ss;
+        __syncthreads();
+        if (wid == 0u) {
+            float tot = (lane < nwarps) ? sm_warp[lane] : 0.0f;
+            tot = warp_sum(tot);
+            if (lane == 0u) sm_warp[0] = rsqrtf(tot / (float)head_v_dim + eps);
+        }
+        __syncthreads();
+        float inv_rms = sm_warp[0];
+
+        size_t out_idx = ((size_t)t * num_v_heads + vh) * head_v_dim + vi;
+        float zv = z[out_idx];
+        float sig_z = 1.0f / (1.0f + expf(-zv));
+        float g = gate_is_sigmoid ? sig_z : (zv * sig_z);
+        core_out[out_idx] = out_vi * inv_rms * nw * g;
+        __syncthreads();
+    }
+}
+
 }

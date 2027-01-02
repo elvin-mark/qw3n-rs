@@ -54,6 +54,9 @@ pub struct LayerCache {
     pub head_v_dim: usize,
     pub recurrent_state: Vec<f32>, // [num_v_heads, head_k_dim, head_v_dim]
     pub has_linear_state: bool,
+    pub cu_conv_state: Option<CudaBuffer>,
+    pub cu_rec_state: Option<CudaBuffer>,
+    pub cu_has_linear_state: bool,
 
     // Qwen4 QSA Indexer cached raw keys: [seen_tokens, indexer_head_dim]
     pub indexer_raw_keys: Vec<f32>,
@@ -145,6 +148,9 @@ impl LayerCache {
             head_v_dim: cfg.linear_value_head_dim,
             recurrent_state,
             has_linear_state: false,
+            cu_conv_state: None,
+            cu_rec_state: None,
+            cu_has_linear_state: false,
             indexer_raw_keys: Vec::new(),
             ple_conv_state,
             ple_conv_len,
@@ -223,6 +229,9 @@ impl LayerCache {
         self.conv_state.fill(0.0);
         self.recurrent_state.fill(0.0);
         self.has_linear_state = false;
+        self.cu_conv_state = None;
+        self.cu_rec_state = None;
+        self.cu_has_linear_state = false;
         self.indexer_raw_keys.clear();
         self.ple_conv_state.fill(0.0);
         self.ple_ngram_context.fill(eos_id);

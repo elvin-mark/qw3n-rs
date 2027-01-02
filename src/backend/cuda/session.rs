@@ -1833,4 +1833,727 @@ impl<'a> CudaSession<'a> {
             )
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_experts_separate_batched(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        gate_buf: &CudaBuffer,
+        gate_qtype: u32,
+        gate_row_bytes: usize,
+        gate_expert_stride: usize,
+        up_buf: &CudaBuffer,
+        up_qtype: u32,
+        up_row_bytes: usize,
+        up_expert_stride: usize,
+        dn_buf: &CudaBuffer,
+        dn_qtype: u32,
+        dn_row_bytes: usize,
+        dn_expert_stride: usize,
+        ids_ptr: CUdeviceptr,
+        wts_ptr: CUdeviceptr,
+        act_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        top_k: usize,
+        hidden: usize,
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Result<()> {
+        let mut x_arg = x_ptr;
+        let mut wg_arg = gate_buf.ptr;
+        let mut wu_arg = up_buf.ptr;
+        let mut ids_arg = ids_ptr;
+        let mut act_arg = act_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut tk_u = top_k as u32;
+        let mut mi_u = moe_inter as u32;
+        let mut hid_u = hidden as u32;
+        let mut gqt_u = gate_qtype;
+        let mut grb_u = gate_row_bytes as u32;
+        let mut gstride_u = gate_expert_stride as u64;
+        let mut uqt_u = up_qtype;
+        let mut urb_u = up_row_bytes as u32;
+        let mut ustride_u = up_expert_stride as u64;
+        let mut mode_u = if is_silu { 1u32 } else { 0u32 };
+        self.invalidate_xq8_if(act_ptr);
+        self.invalidate_xq8_if(out_ptr);
+
+        if seq_len == 1
+            && self.supports_dp4a_qtype(gate_qtype, hidden)
+            && self.supports_dp4a_qtype(up_qtype, hidden)
+        {
+            let mut xq_arg = self.ensure_xq8(x_ptr, hidden)?;
+            let mut p1: [*mut c_void; 15] = [
+                &mut xq_arg as *mut _ as *mut c_void,
+                &mut wg_arg as *mut _ as *mut c_void,
+                &mut wu_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut gqt_u as *mut _ as *mut c_void,
+                &mut grb_u as *mut _ as *mut c_void,
+                &mut gstride_u as *mut _ as *mut c_void,
+                &mut uqt_u as *mut _ as *mut c_void,
+                &mut urb_u as *mut _ as *mut c_void,
+                &mut ustride_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_gate_up_sep_geglu_dp4a,
+                        mi_u.div_ceil(2),
+                        tk_u,
+                        1,
+                        32,
+                        2,
+                        1,
+                        0,
+                        self.stream(),
+                        p1.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_gate_up_sep_geglu_dp4a)",
+                )?;
+            }
+        } else {
+            let mut p1: [*mut c_void; 16] = [
+                &mut x_arg as *mut _ as *mut c_void,
+                &mut wg_arg as *mut _ as *mut c_void,
+                &mut wu_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut act_arg as *mut _ as *mut c_void,
+                &mut sl_u as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut gqt_u as *mut _ as *mut c_void,
+                &mut grb_u as *mut _ as *mut c_void,
+                &mut gstride_u as *mut _ as *mut c_void,
+                &mut uqt_u as *mut _ as *mut c_void,
+                &mut urb_u as *mut _ as *mut c_void,
+                &mut ustride_u as *mut _ as *mut c_void,
+                &mut mode_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_gate_up_sep_geglu,
+                        mi_u.div_ceil(4),
+                        tk_u,
+                        sl_u,
+                        32,
+                        4,
+                        1,
+                        0,
+                        self.stream(),
+                        p1.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_gate_up_sep_geglu_quant)",
+                )?;
+            }
+        }
+
+        // Stage 2: identical down-projection + weighted sum
+        let mut act_in_arg = act_ptr;
+        let mut wdn_arg = dn_buf.ptr;
+        let mut wts_arg = wts_ptr;
+        let mut out_arg = out_ptr;
+        let mut dqt_u = dn_qtype;
+        let mut drb_u = dn_row_bytes as u32;
+        let mut dstride_u = dn_expert_stride as u64;
+
+        if seq_len == 1 && self.supports_dp4a_qtype(dn_qtype, moe_inter) {
+            let mut aq_arg = self.ensure_xq8(act_ptr, top_k * moe_inter)?;
+            let mut p2: [*mut c_void; 11] = [
+                &mut aq_arg as *mut _ as *mut c_void,
+                &mut wdn_arg as *mut _ as *mut c_void,
+                &mut ids_arg as *mut _ as *mut c_void,
+                &mut wts_arg as *mut _ as *mut c_void,
+                &mut out_arg as *mut _ as *mut c_void,
+                &mut tk_u as *mut _ as *mut c_void,
+                &mut hid_u as *mut _ as *mut c_void,
+                &mut mi_u as *mut _ as *mut c_void,
+                &mut dqt_u as *mut _ as *mut c_void,
+                &mut drb_u as *mut _ as *mut c_void,
+                &mut dstride_u as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                return check_cu(
+                    (self.cu.fns.cuLaunchKernel)(
+                        self.cu.fn_moe_down_reduce_dp4a,
+                        hid_u.div_ceil(8),
+                        1,
+                        1,
+                        32,
+                        2,
+                        1,
+                        0,
+                        self.stream(),
+                        p2.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(moe_down_reduce_dp4a)",
+                );
+            }
+        }
+
+        let mut p2: [*mut c_void; 12] = [
+            &mut act_in_arg as *mut _ as *mut c_void,
+            &mut wdn_arg as *mut _ as *mut c_void,
+            &mut ids_arg as *mut _ as *mut c_void,
+            &mut wts_arg as *mut _ as *mut c_void,
+            &mut out_arg as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut hid_u as *mut _ as *mut c_void,
+            &mut mi_u as *mut _ as *mut c_void,
+            &mut dqt_u as *mut _ as *mut c_void,
+            &mut drb_u as *mut _ as *mut c_void,
+            &mut dstride_u as *mut _ as *mut c_void,
+        ];
+        let dn_fn = if dn_qtype == 2 && moe_inter.is_multiple_of(32) {
+            self.cu.fn_moe_down_reduce_q4_0_smem
+        } else {
+            self.cu.fn_moe_down_reduce
+        };
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    dn_fn,
+                    hid_u.div_ceil(4),
+                    sl_u,
+                    1,
+                    32,
+                    4,
+                    1,
+                    0,
+                    self.stream(),
+                    p2.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(moe_down_reduce)",
+            )
+        }
+    }
+
+    pub(crate) fn mul_sigmoid_add(
+        &mut self,
+        dst_ptr: CUdeviceptr,
+        src_ptr: CUdeviceptr,
+        gates_ptr: CUdeviceptr,
+        seq_len: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(dst_ptr);
+        let mut da = dst_ptr;
+        let mut sa = src_ptr;
+        let mut ga = gates_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut h_u = hidden as u32;
+        let total = (seq_len * hidden) as u32;
+        let mut params: [*mut c_void; 5] = [
+            &mut da as *mut _ as *mut c_void,
+            &mut sa as *mut _ as *mut c_void,
+            &mut ga as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_mul_sigmoid_add,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(mul_sigmoid_add_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn hc_expand(
+        &mut self,
+        inp_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        hc_count: usize,
+        h_dim: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(out_ptr);
+        let mut ia = inp_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut hc_u = hc_count as u32;
+        let mut hd_u = h_dim as u32;
+        let total = (seq_len * hc_count * h_dim) as u32;
+        let mut params: [*mut c_void; 5] = [
+            &mut ia as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut hc_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_hc_expand,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(hc_expand_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grouped_rmsnorm(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        w_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        hc_count: usize,
+        h_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(out_ptr);
+        let mut xa = x_ptr;
+        let mut wa = w_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut hc_u = hc_count as u32;
+        let mut hd_u = h_dim as u32;
+        let mut eps_f = eps;
+        let mut params: [*mut c_void; 7] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut wa as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut hc_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+            &mut eps_f as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_grouped_rmsnorm,
+                    (seq_len * hc_count) as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(grouped_rmsnorm_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn silu_scale_inplace(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        scale: f32,
+        len: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(x_ptr);
+        let mut xa = x_ptr;
+        let mut sc_f = scale;
+        let mut n_u = len as u32;
+        let mut params: [*mut c_void; 3] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut sc_f as *mut _ as *mut c_void,
+            &mut n_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_silu_scale_inplace,
+                    n_u.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(silu_scale_inplace_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn hc_mix_mean(
+        &mut self,
+        normed_ptr: CUdeviceptr,
+        mix_w_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        seq_len: usize,
+        hc_count: usize,
+        h_dim: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(out_ptr);
+        let mut na = normed_ptr;
+        let mut ma = mix_w_ptr;
+        let mut oa = out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut hc_u = hc_count as u32;
+        let mut hd_u = h_dim as u32;
+        let total = (seq_len * h_dim) as u32;
+        let mut params: [*mut c_void; 6] = [
+            &mut na as *mut _ as *mut c_void,
+            &mut ma as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut hc_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_hc_mix_mean,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(hc_mix_mean_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn hc_inject_residual(
+        &mut self,
+        h_ptr: CUdeviceptr,
+        sub_out_ptr: CUdeviceptr,
+        inj_ptr: CUdeviceptr,
+        seq_len: usize,
+        hc_count: usize,
+        h_dim: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(h_ptr);
+        let mut ha = h_ptr;
+        let mut sa = sub_out_ptr;
+        let mut ia = inj_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut hc_u = hc_count as u32;
+        let mut hd_u = h_dim as u32;
+        let total = (seq_len * hc_count * h_dim) as u32;
+        let mut params: [*mut c_void; 6] = [
+            &mut ha as *mut _ as *mut c_void,
+            &mut sa as *mut _ as *mut c_void,
+            &mut ia as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut hc_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_hc_inject_residual,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(hc_inject_residual_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn split_q_gate(
+        &mut self,
+        q_raw_ptr: CUdeviceptr,
+        q_out_ptr: CUdeviceptr,
+        gate_out_ptr: CUdeviceptr,
+        seq_len: usize,
+        nh: usize,
+        hd: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(q_out_ptr);
+        self.invalidate_xq8_if(gate_out_ptr);
+        let mut qr = q_raw_ptr;
+        let mut qo = q_out_ptr;
+        let mut go = gate_out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut nh_u = nh as u32;
+        let mut hd_u = hd as u32;
+        let total = (seq_len * nh * hd) as u32;
+        let mut params: [*mut c_void; 6] = [
+            &mut qr as *mut _ as *mut c_void,
+            &mut qo as *mut _ as *mut c_void,
+            &mut go as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_split_q_gate,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(split_q_gate_f32)",
+            )
+        }
+    }
+
+    pub(crate) fn mul_sigmoid_inplace(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        gate_ptr: CUdeviceptr,
+        len: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(x_ptr);
+        let mut xa = x_ptr;
+        let mut ga = gate_ptr;
+        let mut n_u = len as u32;
+        let mut params: [*mut c_void; 3] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut ga as *mut _ as *mut c_void,
+            &mut n_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_mul_sigmoid_inplace,
+                    n_u.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(mul_sigmoid_inplace_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn partial_rope_inplace(
+        &mut self,
+        x_ptr: CUdeviceptr,
+        inv_freq_ptr: CUdeviceptr,
+        seq_len: usize,
+        past_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        half_rot: usize,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(x_ptr);
+        let mut xa = x_ptr;
+        let mut ifa = inv_freq_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut pl_u = past_len as u32;
+        let mut nh_u = num_heads as u32;
+        let mut hd_u = head_dim as u32;
+        let mut hr_u = half_rot as u32;
+        let total = (seq_len * num_heads * half_rot) as u32;
+        let mut params: [*mut c_void; 7] = [
+            &mut xa as *mut _ as *mut c_void,
+            &mut ifa as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut pl_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut hd_u as *mut _ as *mut c_void,
+            &mut hr_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_partial_rope_inplace,
+                    total.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(partial_rope_inplace_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deltanet_conv1d_silu(
+        &mut self,
+        qkv_in_ptr: CUdeviceptr,
+        conv_w_ptr: CUdeviceptr,
+        conv_state_ptr: CUdeviceptr,
+        mixed_qkv_ptr: CUdeviceptr,
+        seq_len: usize,
+        conv_dim: usize,
+        k_sz: usize,
+        has_state: bool,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(mixed_qkv_ptr);
+        let mut qi = qkv_in_ptr;
+        let mut cw = conv_w_ptr;
+        let mut cs = conv_state_ptr;
+        let mut mq = mixed_qkv_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut cd_u = conv_dim as u32;
+        let mut ks_u = k_sz as u32;
+        let mut hs_u = if has_state { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 8] = [
+            &mut qi as *mut _ as *mut c_void,
+            &mut cw as *mut _ as *mut c_void,
+            &mut cs as *mut _ as *mut c_void,
+            &mut mq as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut cd_u as *mut _ as *mut c_void,
+            &mut ks_u as *mut _ as *mut c_void,
+            &mut hs_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_deltanet_conv1d_silu,
+                    cd_u.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(deltanet_conv1d_silu_f32)",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deltanet_recurrence_norm(
+        &mut self,
+        mixed_qkv_ptr: CUdeviceptr,
+        z_ptr: CUdeviceptr,
+        b_raw_ptr: CUdeviceptr,
+        a_raw_ptr: CUdeviceptr,
+        dt_bias_ptr: CUdeviceptr,
+        a_log_ptr: CUdeviceptr,
+        norm_w_ptr: CUdeviceptr,
+        rec_state_ptr: CUdeviceptr,
+        core_out_ptr: CUdeviceptr,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+        eps: f32,
+        v_heads_tiled: bool,
+        gate_is_sigmoid: bool,
+    ) -> Result<()> {
+        self.invalidate_xq8_if(core_out_ptr);
+        let mut mq = mixed_qkv_ptr;
+        let mut zp = z_ptr;
+        let mut bp = b_raw_ptr;
+        let mut ap = a_raw_ptr;
+        let mut dt = dt_bias_ptr;
+        let mut al = a_log_ptr;
+        let mut nw = norm_w_ptr;
+        let mut rs = rec_state_ptr;
+        let mut co = core_out_ptr;
+        let mut sl_u = seq_len as u32;
+        let mut nkh_u = num_k_heads as u32;
+        let mut nvh_u = num_v_heads as u32;
+        let mut hkd_u = head_k_dim as u32;
+        let mut hvd_u = head_v_dim as u32;
+        let mut eps_f = eps;
+        let mut tiled_u = if v_heads_tiled { 1u32 } else { 0u32 };
+        let mut sig_u = if gate_is_sigmoid { 1u32 } else { 0u32 };
+        let mut params: [*mut c_void; 17] = [
+            &mut mq as *mut _ as *mut c_void,
+            &mut zp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut ap as *mut _ as *mut c_void,
+            &mut dt as *mut _ as *mut c_void,
+            &mut al as *mut _ as *mut c_void,
+            &mut nw as *mut _ as *mut c_void,
+            &mut rs as *mut _ as *mut c_void,
+            &mut co as *mut _ as *mut c_void,
+            &mut sl_u as *mut _ as *mut c_void,
+            &mut nkh_u as *mut _ as *mut c_void,
+            &mut nvh_u as *mut _ as *mut c_void,
+            &mut hkd_u as *mut _ as *mut c_void,
+            &mut hvd_u as *mut _ as *mut c_void,
+            &mut eps_f as *mut _ as *mut c_void,
+            &mut tiled_u as *mut _ as *mut c_void,
+            &mut sig_u as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_cu(
+                (self.cu.fns.cuLaunchKernel)(
+                    self.cu.fn_deltanet_recurrence_norm,
+                    nvh_u,
+                    1,
+                    1,
+                    hvd_u,
+                    1,
+                    1,
+                    0,
+                    self.stream(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "cuLaunchKernel(deltanet_recurrence_norm_f32)",
+            )
+        }
+    }
 }

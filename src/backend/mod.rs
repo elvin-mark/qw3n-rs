@@ -1071,6 +1071,73 @@ impl Backend {
         dst
     }
 
+    /// Fused top-K MoE for separate `gate_exps` + `up_exps` + `down_exps` (single CUDA submission).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_top_k_separate(
+        &self,
+        x_tok: &[f32],
+        gate_exps: &[WeightMatrix],
+        up_exps: &[WeightMatrix],
+        down_exps: &[WeightMatrix],
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        moe_inter: usize,
+        is_silu: bool,
+    ) -> Vec<f32> {
+        let hidden = x_tok.len();
+        if let Backend::Cuda(cu) = self {
+            if let (
+                Some((g_buf, g_qt, g_rb, g_stride)),
+                Some((u_buf, u_qt, u_rb, u_stride)),
+                Some((dn_buf, dn_qt, dn_rb, dn_stride)),
+            ) = (
+                WeightMatrix::cuda_packed_moe_slices(gate_exps),
+                WeightMatrix::cuda_packed_moe_slices(up_exps),
+                WeightMatrix::cuda_packed_moe_slices(down_exps),
+            ) {
+                match cu.moe_top_k_separate_quantized_resident(
+                    x_tok,
+                    g_buf,
+                    g_qt,
+                    g_rb,
+                    g_stride,
+                    u_buf,
+                    u_qt,
+                    u_rb,
+                    u_stride,
+                    dn_buf,
+                    dn_qt,
+                    dn_rb,
+                    dn_stride,
+                    expert_ids,
+                    expert_weights,
+                    hidden,
+                    moe_inter,
+                    is_silu,
+                ) {
+                    Ok(out) => return out,
+                    Err(e) => eprintln!("[CUDA fallback moe_top_k_separate]: {e}"),
+                }
+            }
+        }
+        let mut dst = vec![0.0f32; hidden];
+        for (&eid_u32, &w) in expert_ids.iter().zip(expert_weights.iter()) {
+            let eid = eid_u32 as usize;
+            let y = self.mlp_geglu(
+                x_tok,
+                &gate_exps[eid],
+                &up_exps[eid],
+                &down_exps[eid],
+                1,
+                is_silu,
+            );
+            for d in 0..hidden {
+                dst[d] += y[d] * w;
+            }
+        }
+        dst
+    }
+
     /// Bidirectional vision self-attention (`scaling = 1.0`) with padding mask.
     /// Runs as a FlashAttention-style warp kernel on CUDA and multi-threaded on CPU.
     #[allow(clippy::too_many_arguments)]
