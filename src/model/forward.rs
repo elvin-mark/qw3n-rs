@@ -575,7 +575,10 @@ impl QwenModel {
         lcache: &mut LayerCache,
         seq_len: usize,
     ) {
-        self.run_ple(ple, hidden_states, input_ids, lcache, seq_len);
+        let ple_out = self.run_ple(ple, hidden_states, input_ids, lcache, seq_len);
+        for (dst, &src) in hidden_states.iter_mut().zip(ple_out.iter()) {
+            *dst += src;
+        }
     }
 
     /// Qwen4 Hyper-Connection stream mixer (`Qwen4ExpTextGatedResidual`).
