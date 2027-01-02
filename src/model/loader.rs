@@ -1746,6 +1746,8 @@ mod tests {
         let gguf = GgufFile::open(&tmp).unwrap();
         let cfg = QwenConfig::from_gguf(&gguf).unwrap();
         assert_eq!(cfg.arch, QwenArch::Qwen4Exp);
+        assert!(cfg.output_gate_is_sigmoid);
+        assert_eq!(cfg.num_hidden_layers, 2);
         assert_eq!(cfg.hc_count, hc);
         assert_eq!(cfg.hc_lowrank, hc_lr);
         assert_eq!(cfg.ple_layer_ids, vec![1]);

@@ -803,7 +803,7 @@ impl QwenConfig {
             linear_num_key_heads,
             linear_num_value_heads,
             linear_v_heads_tiled: true,
-            output_gate_is_sigmoid: false,
+            output_gate_is_sigmoid: arch == QwenArch::Qwen4Exp,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,
